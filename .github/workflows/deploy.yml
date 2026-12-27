@@ -119,6 +119,9 @@ jobs:
       - name: Compiler unit tests (cargo)
         run: cargo test --manifest-path packages/compiler/Cargo.toml
 
+      - name: JS unit tests (needs the native compiler)
+        run: pnpm test
+
       - name: Build the compiler WASM (the published-consumer path)
         run: pnpm --filter @blazefw/compiler build:wasm
 

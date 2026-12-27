@@ -75,9 +75,11 @@ Given a single mixed file:
 ```tsx
 // components/UserDashboard.blazefw.tsx
 
-import { db } from './db';                    // ← server trigger (DB import)
+import { PrismaClient } from '@prisma/client'; // ← server trigger (DB import)
 
-export async function getUser(id: string) {   // classified: ServerOnly
+const db = new PrismaClient();                // built from it, so server too
+
+export async function getUser(id: string) {   // called by UserCard: BoundaryCrossing
   return db.user.findUnique({ where: { id } });
 }
 
@@ -112,22 +114,27 @@ The Rust `Classifier` runs two passes over every declaration in the file:
 
 | DeclKind | Meaning | Example trigger |
 |---|---|---|
-| `ServerOnly` | Uses server resources | `process.env`, DB imports, `node:*` modules |
+| `ServerOnly` | Uses server resources, or a value built from them | `process.env`, DB imports, `node:*` modules |
 | `ClientOnly` | Uses browser APIs | `window`, `document`, `localStorage` |
 | `Shared` | Pure logic, safe anywhere | Math, string utilities |
 | `BoundaryCrossing` | Server fn called from client | Generates RPC stub automatically |
 | `Mixed` | Both triggers in same fn | Flagged as a compile error |
 
+The compiler reads one file at a time. If `./db` opens the database, the file
+that imports it shows no sign of that, so the Vite plugin stops the build when a
+server module such as `pg` is about to enter the browser bundle through one of
+your own files. A helper file that holds a secret but imports no server module is
+not caught: read secrets from `process.env` inside the function that needs them.
+
 ### Server Triggers (detected by `SecretScanner`)
 
-- `process.env.*` — environment variable access
+- `process` — environment variable access (`process.env.NODE_ENV` is allowed anywhere)
 - Database imports: `prisma`, `drizzle`, `mongoose`, `pg`, `mysql2`, `better-sqlite3`, and more
 - Node.js protocol imports: `node:fs`, `node:crypto`, etc.
 
 ### Client Triggers (detected by `CapabilityScanner`)
 
 - Browser globals: `window`, `document`, `localStorage`, `sessionStorage`, `navigator`, `location`
-- DOM event APIs, `fetch` in browser context
 
 ### Vite Plugin
 
@@ -876,7 +883,7 @@ pnpm dev
 **Run tests for individual packages:**
 
 ```bash
-cd packages/compiler  && cargo test   # Rust slicer + a11y scanner  (44 tests)
+cd packages/compiler  && cargo test   # Rust slicer + a11y scanner  (66 tests)
 cd packages/crdt      && cargo test   # CRDT WASM bridge            (12 tests)
 cd packages/web       && pnpm test    # Web renderer                (33 tests)
 cd packages/email     && pnpm test    # Email renderer              (52 tests)

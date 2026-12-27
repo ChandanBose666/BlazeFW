@@ -8,7 +8,7 @@ BlazeFW Vite plugin — intercepts `.blazefw.tsx` files and routes them through 
 npm install -D @blazefw/vite-plugin
 ```
 
-The plugin requires the `blazefw-compiler` Rust binary. It resolves in this order:
+The plugin uses the native `blazefw-compiler` binary when it finds one, and the WASM build that ships with `@blazefw/compiler` otherwise. The binary resolves in this order:
 1. `BLAZEFW_COMPILER_BIN` environment variable
 2. `packages/compiler/target/release/blazefw-compiler` (release build)
 3. `packages/compiler/target/debug/blazefw-compiler` (debug build)
@@ -50,9 +50,11 @@ Given a single mixed `.blazefw.tsx` file:
 
 ```tsx
 // components/UserDashboard.blazefw.tsx
-import { db } from './db';                     // ← server trigger (DB import)
+import { PrismaClient } from '@prisma/client'; // ← server trigger (DB import)
 
-export async function getUser(id: string) {    // classified: ServerOnly
+const db = new PrismaClient();
+
+export async function getUser(id: string) {    // classified: BoundaryCrossing
   return db.user.findUnique({ where: { id } });
 }
 

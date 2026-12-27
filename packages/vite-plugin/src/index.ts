@@ -1,5 +1,6 @@
 import type { Plugin } from "vite";
 import { sliceSource } from "./bridge.js";
+import { isServerModule } from "./server-modules.js";
 
 export interface BlazefwPluginOptions {
   /**
@@ -33,7 +34,7 @@ export interface BlazefwPluginOptions {
   a11y?: boolean;
 }
 
-const DEFAULT_PATTERN = /.blazefw.tsx?$/;
+const DEFAULT_PATTERN = /\.blazefw\.tsx?$/;
 
 /**
  * Vite plugin that intercepts BlazeFW component files and routes them
@@ -74,6 +75,28 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
 
   return {
     name: "blazefw-compiler",
+    // Run before Vite's esbuild step. After it the JSX and types are gone, and
+    // the compiler needs both to tell a component from a server function.
+    enforce: "pre",
+
+    // The compiler sees one file at a time, so it can't know that `./db` opens
+    // a database. Vite can: stop the build when a server module is about to
+    // enter the browser bundle through one of the app's own files.
+    resolveId(source, importer, options) {
+      if (options?.ssr || !importer || !isServerModule(source)) return null;
+      if (/[\\/]node_modules[\\/]/.test(importer)) return null;
+      // The dependency pre-scan reads files before they are sliced.
+      if ((options as { scan?: boolean } | undefined)?.scan) {
+        return { id: source, external: true };
+      }
+      const file = importer.split("?")[0]!;
+      this.error(
+        `[blazefw] ${file} imports "${source}", which only works on the server, ` +
+          `but this file is part of the browser bundle.\n` +
+          `Import "${source}" in the .blazefw.tsx file that uses it. The compiler ` +
+          `then keeps that code on the server.`,
+      );
+    },
 
     // Tell Vite this plugin handles its own HMR invalidation.
     handleHotUpdate({ file, server }) {

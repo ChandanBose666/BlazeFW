@@ -121,7 +121,9 @@ export async function sliceSource(source: string): Promise<SliceResult> {
     }
     if (result.status !== 0) {
       throw new Error(
-        `[blazefw] Compiler exited with code ${result.status}:\n${result.stderr ?? ""}`,
+        `[blazefw] ${(result.stderr || `compiler exited with code ${result.status}`)
+          .replace(/^blazefw-compiler: /, "")
+          .trim()}`,
       );
     }
     try {
@@ -133,5 +135,11 @@ export async function sliceSource(source: string): Promise<SliceResult> {
 
   // --- WASM fallback path (no native binary / no Rust installed) ---
   const wasmCompile = await loadWasm();
-  return wasmCompile(source);
+  try {
+    return await wasmCompile(source);
+  } catch (cause) {
+    // The WASM build throws a bare string, which Vite prints as "undefined".
+    if (typeof cause === "string") throw new Error(`[blazefw] ${cause}`);
+    throw cause;
+  }
 }
