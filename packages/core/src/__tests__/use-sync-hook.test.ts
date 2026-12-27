@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, jest } from "@jest/globals";
+import { afterEach, beforeEach, describe, expect, it, jest } from "@jest/globals";
 
 /**
  * Runs the real hook. React and the CRDT are replaced by the smallest stand-ins
@@ -37,11 +37,12 @@ class FakeDoc {
 }
 
 let state: { state?: Record<string, string> };
+let unmount: () => void;
 
 jest.unstable_mockModule("react", () => ({
   useRef: (value: unknown) => ({ current: value }),
   useCallback: (fn: unknown) => fn,
-  useEffect: (fn: () => void) => fn(),
+  useEffect: (fn: () => () => void) => { unmount = fn(); },
   useReducer: (reducer: (s: unknown, a: unknown) => typeof state, initial: typeof state) => {
     state = initial;
     return [initial, (action: unknown) => { state = reducer(state, action); }];
@@ -64,7 +65,12 @@ class FakeSocket {
   send(bytes: Uint8Array) {
     this.sent.push(bytes);
   }
+  onclose!: (e: { code: number }) => void;
   close() {}
+  drop(code = 1006) {
+    this.readyState = 3;
+    this.onclose({ code });
+  }
   /** Deliver the server's whole document. */
   receive(data: Record<string, Entry>) {
     this.readyState = FakeSocket.OPEN;
@@ -120,5 +126,88 @@ describe("useSync", () => {
     await FakeSocket.last.onmessage({ data: new Uint8Array([0xff]).buffer });
     expect(rolledBack).toEqual([["bad"]]);
     expect(state.state).toEqual({ ok: "1" });
+  });
+
+  describe("after a dropped connection", () => {
+    /** Runs the pending reconnect timer, whatever its delay. */
+    let reconnect: () => void;
+    let delays: number[];
+    const realSetTimeout = globalThis.setTimeout;
+    beforeEach(() => {
+      delays = [];
+      reconnect = () => { throw new Error("no reconnect planned"); };
+      jest.spyOn(globalThis, "setTimeout").mockImplementation(((fn: () => void, ms = 0) => {
+        if (ms < 100) return realSetTimeout(fn, ms);
+        delays.push(ms);
+        reconnect = fn;
+        return 0;
+      }) as typeof setTimeout);
+    });
+    afterEach(() => { jest.restoreAllMocks(); });
+
+    it("connects again and sends what was written meanwhile", async () => {
+      const [, update] = useSync("c", "1", { serverUrl: "ws://x/sync" });
+      await tick();
+      await FakeSocket.last.receive({ a: ["1", 1] });
+      const first = FakeSocket.last;
+      first.drop();
+      update("offline", "1");
+      expect(first.sent).toHaveLength(0);
+      reconnect();
+      expect(FakeSocket.last).not.toBe(first);
+      await FakeSocket.last.receive({ a: ["2", 2] });
+      expect(state.state).toEqual({ a: "2", offline: "1" });
+      expect(FakeDoc.load(FakeSocket.last.sent[0]!).get("offline")).toBe("1");
+    });
+
+    it("gives a restarted server its document back", async () => {
+      useSync("c", "1", { serverUrl: "ws://x/sync" });
+      await tick();
+      await FakeSocket.last.receive({ a: ["1", 1] });
+      FakeSocket.last.drop();
+      reconnect();
+      await FakeSocket.last.receive({});
+      expect(state.state).toEqual({ a: "1" });
+      expect(FakeDoc.load(FakeSocket.last.sent[0]!).get("a")).toBe("1");
+    });
+
+    it("sends nothing when the server is up to date", async () => {
+      useSync("c", "1", { serverUrl: "ws://x/sync" });
+      await tick();
+      await FakeSocket.last.receive({ a: ["1", 1] });
+      FakeSocket.last.drop();
+      reconnect();
+      await FakeSocket.last.receive({ a: ["1", 1], b: ["1", 1] });
+      expect(FakeSocket.last.sent).toHaveLength(0);
+    });
+
+    it("waits longer each time, up to 10 s, and starts over once connected", async () => {
+      useSync("c", "1", { serverUrl: "ws://x/sync" });
+      await tick();
+      for (let i = 0; i < 8; i++) {
+        FakeSocket.last.drop();
+        reconnect();
+      }
+      expect(delays[0]).toBeLessThanOrEqual(500);
+      expect(delays[7]).toBeGreaterThanOrEqual(5_000);
+      expect(Math.max(...delays)).toBeLessThanOrEqual(10_000);
+      await FakeSocket.last.receive({});
+      FakeSocket.last.drop();
+      expect(delays.at(-1)).toBeLessThanOrEqual(500);
+    });
+
+    it("stops when the server refuses the address, or the component is gone", async () => {
+      useSync("c", "1", { serverUrl: "ws://x/sync" });
+      await tick();
+      FakeSocket.last.drop(4404);
+      expect(delays).toHaveLength(0);
+
+      useSync("c", "1", { serverUrl: "ws://x/sync" });
+      await tick();
+      const socket = FakeSocket.last;
+      unmount();
+      socket.drop();
+      expect(delays).toHaveLength(0);
+    });
   });
 });

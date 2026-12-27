@@ -14,6 +14,12 @@
  *     - `update(key, value)` applies a local change optimistically, saves
  *       the full doc, and sends the bytes to the server over the WebSocket.
  *
+ * Dropped connections:
+ *  - The hook connects again by itself, after 0.5 s and then ever longer, up
+ *    to 10 s. Writes made meanwhile stay in the local doc and are sent once
+ *    the server answers. A close code of 4000 or more means the server refused
+ *    the address, and ends the attempts.
+ *
  * Optimistic rollbacks (Task 4.4):
  *  - After every confirmed server message the hook saves a "last confirmed"
  *    snapshot of the doc bytes.
@@ -39,6 +45,9 @@ import type { CrdtDoc } from "@blazefw/crdt";
  * A single byte with value 0xFF.
  */
 export const REJECTION_FRAME = 0xff;
+
+const RECONNECT_MIN_MS = 500;
+const RECONNECT_MAX_MS = 10_000;
 
 // ---------------------------------------------------------------------------
 // Types
@@ -66,7 +75,8 @@ export interface UseSyncOptions {
    */
   onError?: (err: Error) => void;
   /**
-   * Called when the WebSocket connection closes unexpectedly.
+   * Called when the WebSocket connection closes unexpectedly, and again for
+   * every failed attempt to reconnect.
    */
   onClose?: (event: CloseEvent) => void;
 }
@@ -174,7 +184,7 @@ export function useSync(
   const pendingKeysRef = useRef<Set<string>>(new Set());
 
   /**
-   * Whether the server's first frame has arrived. A ref, because the socket
+   * Whether this connection's first frame has arrived. A ref, because the socket
    * handler outlives the render that created it and would only ever see that
    * render's `hookState`.
    */
@@ -189,12 +199,13 @@ export function useSync(
 
   useEffect(() => {
     let cancelled = false;
-    receivedRef.current = false;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    let delay = RECONNECT_MIN_MS;
 
     const wsUrl = buildWsUrl(serverUrl, collection, id);
     let ws: WebSocket | null = null;
 
-    async function connect() {
+    async function start() {
       // 1. Load WASM + create local doc
       let doc: CrdtDoc;
       try {
@@ -208,6 +219,12 @@ export function useSync(
       docRef.current = doc;
 
       // 2. Open WebSocket
+      connect();
+    }
+
+    // Runs again after a drop. The local doc lives on, with any unsent writes.
+    function connect() {
+      receivedRef.current = false;
       const socket = new WebSocket(wsUrl);
       ws = socket;
       ws.binaryType = "arraybuffer";
@@ -265,18 +282,20 @@ export function useSync(
           for (const key of [...pendingKeysRef.current]) {
             if (server.get(key) === currentDoc.get(key)) pendingKeysRef.current.delete(key);
           }
-          server.free();
-
           currentDoc.merge(bytes);
           confirmedBytesRef.current = bytes;
           const first = !receivedRef.current;
           receivedRef.current = true;
-          dispatch({ type: first ? "ready" : "update", state: docToState(currentDoc) });
+          delay = RECONNECT_MIN_MS;
+          const state = docToState(currentDoc);
+          dispatch({ type: first ? "ready" : "update", state });
 
-          // Writes made before the socket opened were never sent.
-          if (first && pendingKeysRef.current.size > 0) {
+          // Send what this server hasn't seen: writes made while there was no
+          // connection, or everything if it restarted with an empty document.
+          if (first && Object.keys(state).some((key) => server.get(key) !== state[key])) {
             socket.send(currentDoc.save());
           }
+          server.free();
         } catch (err) {
           onErrorRef.current?.(err as Error);
         }
@@ -290,13 +309,18 @@ export function useSync(
       ws.onclose = (event: CloseEvent) => {
         if (cancelled) return;
         onCloseRef.current?.(event);
+        if (event.code >= 4000) return;
+        // Not all at the same moment, or a restarted server gets a stampede.
+        retry = setTimeout(connect, delay * (0.5 + Math.random() / 2));
+        delay = Math.min(delay * 2, RECONNECT_MAX_MS);
       };
     }
 
-    connect();
+    start();
 
     return () => {
       cancelled = true;
+      clearTimeout(retry);
       ws?.close();
       wsRef.current = null;
       docRef.current?.free();
