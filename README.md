@@ -768,7 +768,7 @@ The generated project includes:
 
 - `vite.config.ts` wired to `@blazefw/vite-plugin`
 - `src/App.blazefw.tsx` — a Dashboard component using semantic primitives, showing a live counter and cards for each active pillar
-- Per-feature template files (`sync-server.ts`, `sidecar-init.ts`, `SnapshotWrapper.tsx`, `a11y-setup.tsx`, etc.)
+- Per-feature template files (`sync-server.js`, `sidecar-init.ts`, `SnapshotWrapper.tsx`, `a11y-setup.tsx`, etc.)
 - A `package.json` with exactly the deps needed for the chosen features — nothing extra
 
 ### Adding a pillar later
@@ -893,7 +893,7 @@ cd packages/sidecar   && pnpm test    # Sidecar Worker              (49 tests)
 cd packages/inspector && pnpm test    # BlazeFW Inspector           (59 tests)
 cd packages/snapshot  && pnpm test    # Snapshot Boundary           (39 tests)
 cd packages/a11y      && pnpm test    # Accessibility Layer         (124 tests)
-cd packages/create-blazefw && pnpm test  # Scaffolder                (12 tests)
+cd packages/create-blazefw && pnpm test  # Scaffolder                (14 tests)
 ```
 
 > **Windows note:** `cargo` is not on Git Bash's PATH by default. Either run Rust commands in Windows CMD, or add `export PATH="/c/Users/$USER/.cargo/bin:$PATH"` to your `~/.bashrc`.

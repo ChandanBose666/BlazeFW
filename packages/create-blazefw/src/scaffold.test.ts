@@ -101,7 +101,20 @@ describe('scaffold — package.json', () => {
     assert.ok(pkg.dependencies['@blazefw/core']);
     assert.ok(pkg.dependencies['@blazefw/crdt']);
     assert.ok(pkg.dependencies['@blazefw/sync-server']);
-    assert.doesNotThrow(() => read('src/sync-server.ts'));
+    assert.doesNotThrow(() => read('src/sync-server.js'));
+  });
+
+  it('can type-check server code whatever pillars are chosen', () => {
+    const { pkg, read } = run([]);
+    assert.ok(pkg.devDependencies['@types/node']);
+    assert.ok(JSON.parse(read('tsconfig.json')).compilerOptions.types.includes('node'));
+  });
+
+  it('points the sync demo at the sync server it ships', () => {
+    const { viteConfig, read } = run(['sync']);
+    const port = /port: (\d+)/.exec(read('src/sync-server.js'))?.[1];
+    assert.ok(port && viteConfig.includes(`ws://localhost:${port}`));
+    assert.doesNotMatch(run([]).viteConfig, /proxy/);
   });
 
   it('merges feature scripts (a11y adds audit scripts)', () => {
