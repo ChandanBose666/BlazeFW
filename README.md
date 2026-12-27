@@ -882,7 +882,7 @@ pnpm dev
 **Run tests for individual packages:**
 
 ```bash
-cd packages/compiler  && cargo test   # Rust slicer + a11y scanner  (70 tests)
+cd packages/compiler  && cargo test   # Rust slicer + a11y scanner  (73 tests)
 cd packages/crdt      && cargo test   # CRDT WASM bridge            (12 tests)
 cd packages/web       && pnpm test    # Web renderer                (33 tests)
 cd packages/email     && pnpm test    # Email renderer              (52 tests)

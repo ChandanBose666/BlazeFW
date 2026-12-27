@@ -4,8 +4,9 @@ use swc_core::common::{BytePos, FileName, SourceMap, sync::Lrc, DUMMY_SP};
 use swc_core::ecma::ast::*;
 use swc_core::ecma::codegen::{Config, Emitter, text_writer::JsWriter};
 use swc_core::ecma::parser::{lexer::Lexer, Parser, StringInput, Syntax, TsSyntax};
-use swc_core::ecma::visit::{VisitMut, VisitMutWith};
+use swc_core::ecma::visit::{VisitMut, VisitMutWith, VisitWith};
 use super::classifier::{unwrap_expr, Classifier, DeclKind, ItemInfo};
+use crate::accessibility_scanner::{AccessibilityScanner, AccessibilityViolation};
 use crate::secret_scanner::str_value;
 use crate::triggers::is_server_module;
 
@@ -40,6 +41,8 @@ pub struct SliceResult {
     pub client_js: String,
     /// Functions the client bundle calls over the network, in source order.
     pub rpc: Vec<RpcFunction>,
+    /// Accessibility problems found in the file's JSX.
+    pub violations: Vec<AccessibilityViolation>,
 }
 
 /// One endpoint: `POST /api/__blazefw/<name>` with a JSON object of named args.
@@ -64,6 +67,7 @@ impl SliceResult {
             "server_js": self.server_js,
             "client_js": self.client_js,
             "rpc": self.rpc,
+            "violations": self.violations,
         })
     }
 
@@ -494,6 +498,9 @@ impl Transformer {
             })?;
         split_var_decls(&mut module);
 
+        let mut a11y = AccessibilityScanner::new();
+        module.visit_with(&mut a11y);
+
         // Classify
         let classifier = Classifier::classify(&module);
 
@@ -521,7 +528,7 @@ impl Transformer {
             server_functions_export(&rpc)
         );
 
-        Ok(SliceResult { server_js, client_js, rpc })
+        Ok(SliceResult { server_js, client_js, rpc, violations: a11y.violations })
     }
 }
 

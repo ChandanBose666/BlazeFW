@@ -76,9 +76,8 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
   if (!inspector) {
     console.log("[blazefw] Inspector overlay disabled");
   }
-  // sidecar / a11y flags are reserved for future build-time gating.
+  // Reserved for future build-time gating.
   void sidecar;
-  void a11y;
 
   // Sliced result per file. The source is kept with it because other plugins
   // hand the browser and server builds different code (React's refresh hooks).
@@ -206,6 +205,10 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
         entry = { source: code, sliced: await sliceSource(code) };
         cache.set(id, entry);
         registerEndpoints(id.split("?")[0]!, entry.sliced.rpc);
+        // Warnings, not errors: a rule can be wrong about a wrapped component.
+        for (const v of a11y ? entry.sliced.violations : []) {
+          this.warn(`[blazefw] <${v.element}>: ${v.message} (${v.rule}, WCAG ${v.wcag})`);
+        }
       }
       const { sliced } = entry;
 

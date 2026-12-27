@@ -13,6 +13,8 @@ export interface SliceResult {
   client_js: string;
   /** Functions the client bundle calls over the network. */
   rpc: RpcFunction[];
+  /** Accessibility problems found in the file's JSX. */
+  violations: { rule: string; wcag: string; message: string; element: string }[];
 }
 
 export interface RpcFunction {

@@ -18,7 +18,7 @@ after(async () => {
   dirs.forEach((d) => rmSync(d, { recursive: true, force: true }));
 });
 
-function app(files) {
+function app(files, options) {
   const root = mkdtempSync(join(tmpdir(), "blazefw-plugin-"));
   dirs.push(root);
   for (const [name, text] of Object.entries(files)) {
@@ -30,17 +30,17 @@ function app(files) {
     configFile: false,
     logLevel: "silent",
     esbuild: { jsx: "transform", jsxFactory: "h", tsconfigRaw: {} },
-    plugins: [blazefw({ sync: false, inspector: false })],
+    plugins: [blazefw({ sync: false, inspector: false, ...options })],
   };
 }
 
 /** Bundles `files` (entry: main.tsx) and returns the browser code as one string. */
-async function bundle(files) {
-  const config = app(files);
+async function bundle(files, options, onwarn) {
+  const config = app(files, options);
   const { root } = config;
   await build({
     ...config,
-    build: { minify: false, rollupOptions: { input: join(root, "main.tsx") } },
+    build: { minify: false, rollupOptions: { input: join(root, "main.tsx"), onwarn } },
   });
   const assets = join(root, "dist", "assets");
   return readdirSync(assets).map((f) => readFileSync(join(assets, f), "utf8")).join("\n");
@@ -164,4 +164,17 @@ test("two server functions with one name stop the build", async () => {
     }),
     /two server functions are called "save"/,
   );
+});
+
+test("accessibility problems are reported while building", async () => {
+  const files = {
+    "main.tsx": MAIN,
+    "App.blazefw.tsx": `declare const h: any;\nexport function App() { return <div><img src="a.png" /><img src="b.png" alt="" /></div>; }`,
+  };
+  const warnings = [];
+  await bundle(files, {}, (w) => warnings.push(w.message));
+  assert.equal(warnings.filter((w) => /missing-alt/.test(w)).length, 1, warnings.join("\n"));
+  warnings.length = 0;
+  await bundle(files, { a11y: false }, (w) => warnings.push(w.message));
+  assert.deepEqual(warnings, []);
 });

@@ -297,3 +297,10 @@ fn the_server_bundle_hands_over_private_endpoints_too() {
     assert!(r.server_js.contains("__blazefw_functions = { count }"), "{}", r.server_js);
     assert!(!r.client_js.contains("__blazefw_functions"));
 }
+
+#[test]
+fn accessibility_problems_come_back_with_the_bundles() {
+    let r = slice("export function A() { return <img src='a.png' />; }");
+    assert_eq!(r.violations.len(), 1);
+    assert_eq!(r.violations[0].rule, "missing-alt");
+}
