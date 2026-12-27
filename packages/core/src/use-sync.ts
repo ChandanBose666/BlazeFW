@@ -173,6 +173,13 @@ export function useSync(
   /** Keys that have been optimistically written since the last confirmation. */
   const pendingKeysRef = useRef<Set<string>>(new Set());
 
+  /**
+   * Whether the server's first frame has arrived. A ref, because the socket
+   * handler outlives the render that created it and would only ever see that
+   * render's `hookState`.
+   */
+  const receivedRef = useRef(false);
+
   const onRollbackRef = useRef(onRollback);
   const onErrorRef = useRef(onError);
   const onCloseRef = useRef(onClose);
@@ -182,6 +189,7 @@ export function useSync(
 
   useEffect(() => {
     let cancelled = false;
+    receivedRef.current = false;
 
     const wsUrl = buildWsUrl(serverUrl, collection, id);
     let ws: WebSocket | null = null;
@@ -200,7 +208,8 @@ export function useSync(
       docRef.current = doc;
 
       // 2. Open WebSocket
-      ws = new WebSocket(wsUrl);
+      const socket = new WebSocket(wsUrl);
+      ws = socket;
       ws.binaryType = "arraybuffer";
       wsRef.current = ws;
 
@@ -247,25 +256,26 @@ export function useSync(
           return;
         }
 
-        // --- Normal data frame ---
+        // --- Normal data frame: the server's whole document ---
+        // Always merge. Replacing the local doc would drop writes the server
+        // hadn't seen when it sent this frame, and it never echoes them back.
         try {
-          if (hookState.status === "loading") {
-            // First frame: full snapshot
-            const loaded = await loadDoc(bytes);
-            if (cancelled) { loaded.free(); return; }
+          const server = await loadDoc(bytes);
+          if (cancelled) { server.free(); return; }
+          for (const key of [...pendingKeysRef.current]) {
+            if (server.get(key) === currentDoc.get(key)) pendingKeysRef.current.delete(key);
+          }
+          server.free();
 
-            currentDoc.free();
-            docRef.current = loaded;
-            confirmedBytesRef.current = bytes;
-            pendingKeysRef.current.clear();
-            dispatch({ type: "ready", state: docToState(loaded) });
-          } else {
-            // Subsequent frames: delta from server (confirmed broadcast)
-            currentDoc.merge(bytes);
-            // Save updated confirmed state
-            confirmedBytesRef.current = currentDoc.save();
-            pendingKeysRef.current.clear();
-            dispatch({ type: "update", state: docToState(currentDoc) });
+          currentDoc.merge(bytes);
+          confirmedBytesRef.current = bytes;
+          const first = !receivedRef.current;
+          receivedRef.current = true;
+          dispatch({ type: first ? "ready" : "update", state: docToState(currentDoc) });
+
+          // Writes made before the socket opened were never sent.
+          if (first && pendingKeysRef.current.size > 0) {
+            socket.send(currentDoc.save());
           }
         } catch (err) {
           onErrorRef.current?.(err as Error);
