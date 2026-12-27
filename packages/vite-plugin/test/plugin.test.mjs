@@ -5,7 +5,7 @@ import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, before, test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { build, createServer } from "vite";
 import { blazefw } from "../dist/index.js";
 import { SERVER_MODULES, isServerModule } from "../dist/server-modules.js";
@@ -354,4 +354,55 @@ test("accessibility problems are reported while building", async () => {
   warnings.length = 0;
   await bundle(files, { a11y: false }, (w) => warnings.push(w.message));
   assert.deepEqual(warnings, []);
+});
+
+// Stands in for @blazefw/server: records what the built server tells it.
+const FAKE_SERVER = {
+  "node_modules/@blazefw/server/package.json": `{"name":"@blazefw/server","type":"module","main":"index.js"}`,
+  "node_modules/@blazefw/server/index.js": `export const calls = [];
+export const registerServerFn = (...a) => calls.push(a);
+export const start = (options) => { globalThis.__started = { calls, options }; };`,
+};
+const SERVED = {
+  "index.html": `<script type="module" src="/main.tsx"></script>`,
+  "package.json": `{"name":"served"}`,
+  "main.tsx": MAIN,
+  "App.blazefw.tsx": `import { db } from "./db";
+export async function getUser(id: string, limit = 5) { return { id, limit, row: db.query(id) }; }
+export async function unusedElsewhere() { return process.env.X; }
+${COMPONENT}`,
+  "db.ts": `const url = process.env.DB_URL; export const db = { query: (q: string) => url + "/" + q };`,
+  "Orphan.blazefw.tsx": `export async function orphan() { return process.env.X; }`,
+};
+
+test("vite build --ssr builds a server for the functions the site calls", async () => {
+  const config = app({ ...FAKE_SERVER, ...SERVED });
+  await build(config);
+  await build({ ...config, plugins: [blazefw({ sync: false })], build: { ssr: true } });
+
+  assert.ok(readdirSync(join(config.root, "dist")).includes("index.html"), "the site is still there");
+  assert.deepEqual(readdirSync(join(config.root, "dist-server")), ["server.mjs"]);
+
+  process.env.DB_URL = "db:";
+  await import(pathToFileURL(join(config.root, "dist-server", "server.mjs")).href);
+  const { calls, options } = globalThis.__started;
+  assert.deepEqual(options, { demo: false, site: join(config.root, "dist") });
+  const [name, fn, params] = calls.find(([n]) => n === "getUser");
+  assert.deepEqual([name, params.map((p) => p.name)], ["getUser", ["id", "limit"]]);
+  assert.deepEqual(await fn("7"), { id: "7", limit: 5, row: "db:/7" });
+  assert.ok(!calls.some(([n]) => n === "orphan"), "a file the site never loads gets no address");
+});
+
+test("a server build says what is missing", async () => {
+  const first = app({ ...FAKE_SERVER, ...SERVED });
+  await assert.rejects(build({ ...first, build: { ssr: true } }), /run `vite build` before/);
+  const second = app(SERVED);
+  await build(second);
+  await assert.rejects(build({ ...second, build: { ssr: true } }), /needs @blazefw\/server/);
+});
+
+test("an app with its own --ssr entry is left alone", async () => {
+  const config = app({ "entry.ts": `export const mine = 1;` });
+  await build({ ...config, build: { ssr: "entry.ts" } });
+  assert.deepEqual(readdirSync(join(config.root, "dist")), ["entry.mjs"]);
 });

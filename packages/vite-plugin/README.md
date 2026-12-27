@@ -106,6 +106,10 @@ The compiler sees one file. For `import { db } from './db'` the plugin (`src/ser
 
 An ordinary file is never split. If the browser needs part of a file that also uses a server package, the build stops and names the file. A secret typed into a file that shows no sign of being server code is not caught; the repository README lists what is and isn't covered.
 
+## Production
+
+`vite build` writes the site, and `vite build --ssr` a Node server for the functions it calls. See "Running a built app" in the `@blazefw/server` README. An app that passes its own entry to `--ssr` is left alone.
+
 ## HMR
 
 The plugin hooks into Vite's `handleHotUpdate` — when a `.blazefw.tsx` file changes, its cache entry is cleared and a full page reload is triggered automatically. When a helper file it depends on changes, it is split again. No manual restart needed.

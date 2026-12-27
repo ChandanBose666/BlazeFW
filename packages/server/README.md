@@ -64,13 +64,31 @@ export async function getUser(id) {
   endpoint with its parameter names (`rpc`). The server half of a file exports
   the matching functions as `__blazefw_functions`.
 - `vite dev` answers these calls itself, from `@blazefw/vite-plugin`.
-- **Missing:** a production server entry. Nothing builds the server halves or
-  registers them here, so `registerServerFn` is still called by hand.
-  `// TODO(phase1.5): generate registry from compiler manifest`
+- In production, `vite build --ssr` builds an entry that registers them here
+  (see "Running a built app").
 - **Missing:** this server accepts any content type and does not check
   arguments or who is calling. Every function in the registry is public.
 - The demo in `apps/web/src/main.ts` still calls the route by hand and has no
   `.blazefw.tsx` file.
+
+## Running a built app
+
+```bash
+vite build              # dist/: the site
+vite build --ssr        # dist-server/server.js: the functions it calls
+node dist-server/server.js
+```
+
+The second build needs `@blazefw/server` in the app's dependencies. The server
+answers the calls and serves `dist/`, with `index.html` for client-side routes.
+It reads `PORT` (default 3000). `server.mjs` is the name when `package.json`
+doesn't say `"type": "module"`.
+
+- Run both builds: the second uses a list that the first writes.
+- Packages stay external, so `node_modules` has to be there at run time.
+- **Every exported server function in a `.blazefw` file the site loads can be
+  called by anyone who can reach the server.** Check inside the function who is
+  asking and what they sent.
 
 ## Running in dev
 

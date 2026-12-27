@@ -100,10 +100,11 @@ export async function getUser(id) {
 ```
 
 > **Honest status:** the compiler emits this call, and `vite dev` answers it by
-> running the server half. A production build does not yet produce a server:
-> the build prints a warning listing the functions that need one, and
-> registering them with `@blazefw/server` is still by hand (see
-> `packages/server/README.md`, "Compiler integration gaps").
+> running the server half. For production, `vite build --ssr` after `vite build`
+> writes `dist-server/server.js`, which answers the calls and serves the site
+> with `@blazefw/server` (see `packages/server/README.md`, "Running a built
+> app"). It does not check who is calling: every exported server function is
+> public.
 
 ### Classification System
 

@@ -1,4 +1,5 @@
-import type { Plugin } from "vite";
+import { join } from "node:path";
+import type { Plugin, ResolvedConfig } from "vite";
 import { sliceSource, type RpcFunction, type SliceResult } from "./bridge.js";
 import {
   endpointName,
@@ -10,6 +11,15 @@ import {
   sendJson,
   toPositional,
 } from "./rpc.js";
+import {
+  RESOLVED_SERVER_ENTRY_ID,
+  SERVER_ENTRY_ID,
+  serverBuildConfig,
+  serverEntry,
+  wantsServerBuild,
+  writeEndpoints,
+  type Endpoint,
+} from "./server-build.js";
 import { ServerGraph, type PackageOptions } from "./server-graph.js";
 
 export interface BlazefwPluginOptions {
@@ -94,7 +104,7 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
   const helpersOf = new Map<string, string[]>();
 
   // Every server function the browser may call, and the file it lives in.
-  const endpoints = new Map<string, { file: string; fn: RpcFunction }>();
+  const endpoints = new Map<string, Endpoint>();
 
   function registerEndpoints(file: string, functions: RpcFunction[]): void {
     for (const [name, e] of endpoints) if (e.file === file) endpoints.delete(name);
@@ -112,6 +122,8 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
 
   let isBuild = false;
   let isSSRBuild = false;
+  let isServerBuild = false;
+  let config: ResolvedConfig;
   let graph: ServerGraph;
 
   return {
@@ -120,11 +132,18 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
     // the compiler needs both to tell a component from a server function.
     enforce: "pre",
 
+    // `vite build --ssr` without an entry builds the production server.
+    config(user, { command }) {
+      isServerBuild = wantsServerBuild(user, command);
+      return isServerBuild ? serverBuildConfig(user) : undefined;
+    },
+
     // `transform` keeps server code out of every .blazefw file. What is left is
     // an ordinary file that the browser needs and that also uses a server
     // package. Nothing can split that, so stop the build.
     async resolveId(source, importer, options) {
       if (source === RUNTIME_ID) return RESOLVED_RUNTIME_ID;
+      if (source === SERVER_ENTRY_ID) return RESOLVED_SERVER_ENTRY_ID;
       if (options?.ssr || !importer || /^[./\0]/.test(source)) return null;
       const file = importer.split("?")[0]!;
       if (/[\\/]node_modules[\\/]/.test(file)) return null;
@@ -142,8 +161,17 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
       );
     },
 
-    load(id) {
-      return id === RESOLVED_RUNTIME_ID ? RUNTIME_CODE : null;
+    async load(id) {
+      if (id === RESOLVED_RUNTIME_ID) return RUNTIME_CODE;
+      if (id !== RESOLVED_SERVER_ENTRY_ID) return null;
+      const resolve = config.createResolver();
+      const importer = join(config.root, "index.html");
+      if (!(await resolve("@blazefw/server", importer, false, true).catch(() => undefined))) {
+        this.error("[blazefw] the server build needs @blazefw/server. Add it to your dependencies.");
+      }
+      const entry = serverEntry(config);
+      if ("error" in entry) this.error(`[blazefw] ${entry.error}`);
+      return entry.code;
     },
 
     // In dev, answer the calls here by running the function's server half.
@@ -181,6 +209,12 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
       });
     },
 
+    writeBundle() {
+      if (isBuild && !isSSRBuild) {
+        writeEndpoints(config.cacheDir, config.root, endpoints.values());
+      }
+    },
+
     // A static build has nothing to answer these calls. Say so while someone
     // is looking, not when a visitor presses the button.
     closeBundle() {
@@ -188,12 +222,13 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
         console.warn(
           `[blazefw] this build calls ${endpoints.size} server function(s): ` +
             `${[...endpoints.keys()].join(", ")}. Something must answer POST ${RPC_PREFIX}<name>, ` +
-            `or those calls fail. Static hosting alone won't.`,
+            `or those calls fail. Static hosting alone won't; \`vite build --ssr\` builds a server that does.`,
         );
       }
     },
 
-    configResolved(config) {
+    configResolved(resolved) {
+      config = resolved;
       isBuild = config.command === "build";
       isSSRBuild = Boolean(config.build.ssr);
       const resolve = config.createResolver();
@@ -242,7 +277,7 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
         cache.set(id, entry);
         registerEndpoints(file, entry.sliced.rpc);
         // Warnings, not errors: a rule can be wrong about a wrapped component.
-        for (const v of a11y ? entry.sliced.violations : []) {
+        for (const v of a11y && !isServerBuild ? entry.sliced.violations : []) {
           this.warn(`[blazefw] <${v.element}>: ${v.message} (${v.rule}, WCAG ${v.wcag})`);
         }
       }
