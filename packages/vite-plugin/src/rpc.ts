@@ -53,10 +53,21 @@ export function sendJson(res: ServerResponse, status: number, body: unknown): vo
   res.end(JSON.stringify(body ?? null));
 }
 
-/** The request's JSON object, or `null` if it isn't one. */
-export async function readArgs(req: IncomingMessage): Promise<Record<string, unknown> | null> {
+/** Same limit as @blazefw/server, so a call can't work in dev and fail live. */
+const MAX_BODY_BYTES = 1024 * 1024;
+
+/** The request's JSON object, `null` if it isn't one, or "too large". */
+export async function readArgs(
+  req: IncomingMessage,
+): Promise<Record<string, unknown> | null | "too large"> {
   const chunks: Buffer[] = [];
-  for await (const chunk of req) chunks.push(chunk as Buffer);
+  let size = 0;
+  for await (const chunk of req) {
+    size += (chunk as Buffer).length;
+    // Keep reading, so that the browser gets the answer, but store nothing.
+    if (size <= MAX_BODY_BYTES) chunks.push(chunk as Buffer);
+  }
+  if (size > MAX_BODY_BYTES) return "too large";
   try {
     const args: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     return typeof args === "object" && args !== null && !Array.isArray(args)

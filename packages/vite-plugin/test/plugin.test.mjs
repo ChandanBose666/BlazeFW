@@ -329,6 +329,7 @@ test("dev: errors keep their details on the server, and bad requests are refused
   assert.equal((await hit("join", post("{}", "text/plain"))).status, 415);
   assert.equal((await hit("join", post("[1]"))).status, 400);
   assert.equal((await hit("join", post("{bad"))).status, 400);
+  assert.equal((await hit("join", post(JSON.stringify({ book: "x".repeat(2 ** 20) })))).status, 413);
   assert.equal((await hit("toString", post("{}"))).status, 404);
 });
 

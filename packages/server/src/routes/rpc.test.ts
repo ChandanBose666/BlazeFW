@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../app.js";
 import { registerServerFn } from "../rpc/registry.js";
+import { MAX_BODY_BYTES } from "./rpc.js";
 
 let logSpy: ReturnType<typeof vi.spyOn>;
 let errorSpy: ReturnType<typeof vi.spyOn>;
@@ -68,6 +69,52 @@ describe("POST /api/__blazefw/:fnName", () => {
     expect(res.status).toBe(400);
     const body = await res.json();
     expect(body.error.message).toMatch(/JSON object/);
+  });
+
+  it("refuses the content types a page on another site could send", async () => {
+    const called = vi.fn(async () => "ran");
+    registerServerFn("transfer", called);
+    for (const type of ["text/plain", "application/x-www-form-urlencoded", "multipart/form-data; boundary=x", "text/plain; application/json", undefined]) {
+      const res = await createApp().request("/api/__blazefw/transfer", {
+        method: "POST",
+        headers: type ? { "content-type": type } : {},
+        body: "{}",
+      });
+      expect(res.status, String(type)).toBe(415);
+    }
+    expect(called).not.toHaveBeenCalled();
+    const json = await createApp().request("/api/__blazefw/transfer", {
+      method: "POST",
+      headers: { "content-type": "application/json; charset=utf-8" },
+      body: "{}",
+    });
+    expect(json.status).toBe(200);
+  });
+
+  it("does not allow another origin to send JSON", async () => {
+    const res = await createApp().request("/api/__blazefw/getServerTime", {
+      method: "OPTIONS",
+      headers: {
+        origin: "https://evil.example",
+        "access-control-request-method": "POST",
+        "access-control-request-headers": "content-type",
+      },
+    });
+    expect(res.headers.get("access-control-allow-origin")).toBeNull();
+  });
+
+  it("refuses bodies over 1 MB, with or without a length header", async () => {
+    const big = JSON.stringify({ a: "x".repeat(MAX_BODY_BYTES) });
+    expect((await callRpc("/api/__blazefw/getServerTime", big)).status).toBe(413);
+    const stream = new Response(big).body!;
+    const res = await createApp().request("/api/__blazefw/getServerTime", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: stream,
+      duplex: "half",
+    } as RequestInit);
+    expect(res.status).toBe(413);
+    expect((await res.json()).error.message).toBe("Request body too large");
   });
 
   it("routes a throwing function through the structured 500 handler", async () => {

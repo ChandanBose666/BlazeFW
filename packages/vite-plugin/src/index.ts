@@ -187,10 +187,13 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
             return sendJson(res, 405, { error: { message: "Use POST", fn: fn.name } });
           }
           // A cross-site form can't send this type without a preflight.
-          if (!/^application\/json\b/.test(req.headers["content-type"] ?? "")) {
+          if (!/^application\/json\s*(;|$)/i.test(req.headers["content-type"] ?? "")) {
             return sendJson(res, 415, { error: { message: "Send application/json", fn: fn.name } });
           }
           const args = await readArgs(req);
+          if (args === "too large") {
+            return sendJson(res, 413, { error: { message: "Request body too large", fn: fn.name } });
+          }
           if (!args) {
             return sendJson(res, 400, {
               error: { message: "Request body must be a JSON object of named args", fn: fn.name },

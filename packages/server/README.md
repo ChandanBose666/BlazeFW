@@ -66,8 +66,12 @@ export async function getUser(id) {
 - `vite dev` answers these calls itself, from `@blazefw/vite-plugin`.
 - In production, `vite build --ssr` builds an entry that registers them here
   (see "Running a built app").
-- **Missing:** this server accepts any content type and does not check
-  arguments or who is calling. Every function in the registry is public.
+- Requests must be `application/json` (415 otherwise) and at most 1 MB (413).
+  The first keeps pages on other sites from calling functions with a visitor's
+  cookies: browsers ask before sending JSON across origins, and this server
+  allows none.
+- **Missing:** arguments and callers are not checked. Every function in the
+  registry is public.
 - The demo in `apps/web/src/main.ts` still calls the route by hand and has no
   `.blazefw.tsx` file.
 
