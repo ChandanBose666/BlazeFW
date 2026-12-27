@@ -41,6 +41,12 @@ blazefw({
   // Glob pattern for files to process.
   // Default: /.blazefw.tsx?$/  (matches .blazefw.tsx and .blazefw.ts)
   include: /.blazefw.tsx?$/,
+
+  // The plugin works out which packages only run on a server. Correct it here.
+  packages: {
+    server: ['acme-db'],       // keep this one out of the browser too
+    browser: ['some-package'], // this one is fine in the browser
+  },
 })
 ```
 
@@ -50,9 +56,7 @@ Given a single mixed `.blazefw.tsx` file:
 
 ```tsx
 // components/UserDashboard.blazefw.tsx
-import { PrismaClient } from '@prisma/client'; // ← server trigger (DB import)
-
-const db = new PrismaClient();
+import { db } from './db';                     // ← server trigger: ./db opens the database
 
 export async function getUser(id: string) {    // classified: BoundaryCrossing
   return db.user.findUnique({ where: { id } });
@@ -96,9 +100,15 @@ export function UserCard({ userId }) {
 | `BoundaryCrossing` | Server fn called from client code | Gets RPC stub in client bundle |
 | `Mixed` | Both triggers in same function | **Compile error** — must be split manually |
 
+## Following imports
+
+The compiler sees one file. For `import { db } from './db'` the plugin (`src/server-graph.ts`) reads `./db` and what that imports, and passes the compiler the names that lead to server code. A package counts as server code when it is on the list in `src/server-modules.ts`, or when its browser build still loads a builtin with no browser equivalent (`net`, `fs`, `tls`, ...).
+
+An ordinary file is never split. If the browser needs part of a file that also uses a server package, the build stops and names the file. A secret typed into a file that shows no sign of being server code is not caught; the repository README lists what is and isn't covered.
+
 ## HMR
 
-The plugin hooks into Vite's `handleHotUpdate` — when a `.blazefw.tsx` file changes, its cache entry is cleared and a full page reload is triggered automatically. No manual restart needed.
+The plugin hooks into Vite's `handleHotUpdate` — when a `.blazefw.tsx` file changes, its cache entry is cleared and a full page reload is triggered automatically. When a helper file it depends on changes, it is split again. No manual restart needed.
 
 ## Environment variable
 

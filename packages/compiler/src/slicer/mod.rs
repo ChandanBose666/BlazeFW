@@ -1,5 +1,5 @@
 pub mod classifier;
 pub mod transformer;
 
-pub use classifier::{Classifier, ClassifiedDecl, DeclKind};
-pub use transformer::{RpcFunction, RpcParam, SliceResult, Transformer};
+pub use classifier::{Classifier, ClassifiedDecl, DeclKind, ServerImport};
+pub use transformer::{analyze, Analysis, RpcFunction, RpcParam, SliceResult, Transformer};

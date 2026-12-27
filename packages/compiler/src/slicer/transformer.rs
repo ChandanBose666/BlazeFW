@@ -4,11 +4,12 @@ use swc_core::common::{BytePos, FileName, SourceMap, sync::Lrc, DUMMY_SP};
 use swc_core::ecma::ast::*;
 use swc_core::ecma::codegen::{Config, Emitter, text_writer::JsWriter};
 use swc_core::ecma::parser::{lexer::Lexer, Parser, StringInput, Syntax, TsSyntax};
-use swc_core::ecma::visit::{VisitMut, VisitMutWith, VisitWith};
-use super::classifier::{unwrap_expr, Classifier, DeclKind, ItemInfo};
+use swc_core::ecma::visit::{Visit, VisitMut, VisitMutWith, VisitWith};
+use super::classifier::{
+    unwrap_expr, Classifier, DeclKind, ItemInfo, ServerImport, ServerImports,
+};
 use crate::accessibility_scanner::{AccessibilityScanner, AccessibilityViolation};
 use crate::secret_scanner::str_value;
-use crate::triggers::is_server_module;
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -83,42 +84,6 @@ impl SliceResult {
 // ---------------------------------------------------------------------------
 // Internal: RPC stubs
 // ---------------------------------------------------------------------------
-
-/// Builds:
-/// ```js
-/// {
-///   throw new Error("...");
-/// }
-/// ```
-fn build_throw_body(msg: String) -> BlockStmt {
-    let error_ident = Box::new(Expr::Ident(Ident::new("Error".into(), DUMMY_SP, Default::default())));
-
-    let msg_arg = ExprOrSpread {
-        spread: None,
-        expr: Box::new(Expr::Lit(Lit::Str(Str {
-            span: DUMMY_SP,
-            value: msg.into(),
-            raw: None,
-        }))),
-    };
-
-    let throw_expr = Expr::New(NewExpr {
-        span: DUMMY_SP,
-        callee: error_ident,
-        args: Some(vec![msg_arg]),
-        type_args: None,
-        ctxt: Default::default(),
-    });
-
-    BlockStmt {
-        span: DUMMY_SP,
-        stmts: vec![Stmt::Throw(ThrowStmt {
-            span: DUMMY_SP,
-            arg: Box::new(throw_expr),
-        })],
-        ctxt: Default::default(),
-    }
-}
 
 /// Builds:
 /// ```js
@@ -222,16 +187,7 @@ struct Stubber<'a> {
 
 impl Stubber<'_> {
     fn stub(&mut self, params: Vec<RpcParam>) -> (Vec<Pat>, BlockStmt) {
-        let name = &self.item.names[0];
-        if self.item.component {
-            return (
-                vec![],
-                build_throw_body(format!(
-                    "[blazefw] '{name}' reads server data while rendering, so it only runs on the server."
-                )),
-            );
-        }
-        let f = RpcFunction { name: name.clone(), params };
+        let f = RpcFunction { name: self.item.names[0].clone(), params };
         let stub = (f.params.iter().map(param_pat).collect(), build_rpc_body(&f));
         self.rpc = Some(f);
         stub
@@ -245,7 +201,7 @@ impl VisitMut for Stubber<'_> {
             .into_iter()
             .map(|pat| Param { span: DUMMY_SP, decorators: vec![], pat })
             .collect();
-        f.is_async = !self.item.component;
+        f.is_async = true;
         f.is_generator = false;
         f.return_type = None;
         f.type_params = None;
@@ -255,7 +211,7 @@ impl VisitMut for Stubber<'_> {
     fn visit_mut_arrow_expr(&mut self, a: &mut ArrowExpr) {
         let (params, body) = self.stub(rpc_params(a.params.iter()));
         a.params = params;
-        a.is_async = !self.item.component;
+        a.is_async = true;
         a.return_type = None;
         a.type_params = None;
         a.body = Box::new(BlockStmtOrExpr::BlockStmt(body));
@@ -347,7 +303,11 @@ fn without_imports(item: ModuleItem, unused: &HashSet<String>) -> Option<ModuleI
 
 /// Client module: server functions become stubs, other server code goes, and so
 /// does everything that only server code was using.
-fn build_client_module(module: &Module, items: &[ItemInfo]) -> (Module, Vec<RpcFunction>) {
+fn build_client_module(
+    module: &Module,
+    items: &[ItemInfo],
+    known: &ServerImports,
+) -> (Module, Vec<RpcFunction>) {
     // Names only the removed code used. Private declarations among them are
     // server code in practice (`const STAFF_NOTE = "..."`), so they go as well,
     // which can free up more names.
@@ -406,7 +366,7 @@ fn build_client_module(module: &Module, items: &[ItemInfo]) -> (Module, Vec<RpcF
     let client = Module {
         body: body
             .into_iter()
-            .filter(|item| !is_server_import(item))
+            .filter(|item| !is_server_import(item, known))
             .filter_map(|item| without_exports(item, &removed_names))
             .filter_map(|item| without_imports(item, &unused))
             .collect(),
@@ -415,12 +375,12 @@ fn build_client_module(module: &Module, items: &[ItemInfo]) -> (Module, Vec<RpcF
     (client, rpc)
 }
 
-fn is_server_import(item: &ModuleItem) -> bool {
-    matches!(
-        item,
-        ModuleItem::ModuleDecl(ModuleDecl::Import(i))
-            if !i.type_only && is_server_module(&str_value(&i.src))
-    )
+/// `import pg from 'pg'`, and `import './connect'` when that file opens one.
+fn is_server_import(item: &ModuleItem, known: &ServerImports) -> bool {
+    let ModuleItem::ModuleDecl(ModuleDecl::Import(i)) = item else { return false };
+    let source = str_value(&i.src);
+    !i.type_only
+        && (known.all(&source) || (i.specifiers.is_empty() && known.touches_server(&source)))
 }
 
 /// Server module: everything except code that touches browser globals.
@@ -474,35 +434,24 @@ impl Transformer {
     /// files are React components. `.blazefw.ts` files are also parsed in TSX
     /// mode, so old-style `<T>x` type assertions must be written `x as T`.
     pub fn transform(source: &str) -> Result<SliceResult, TransformError> {
-        // Parse — TSX so JSX elements and TypeScript syntax are both accepted.
-        let cm: Lrc<SourceMap> = Default::default();
-        let fm = cm.new_source_file(FileName::Anon.into(), source.to_string());
-        let lexer = Lexer::new(
-            Syntax::Typescript(TsSyntax {
-                tsx: true,
-                ..Default::default()
-            }),
-            Default::default(),
-            StringInput::from(&*fm),
-            None,
-        );
+        Self::transform_with(source, &[])
+    }
+
+    /// Like [`Transformer::transform`], told which imports lead to server code.
+    pub fn transform_with(
+        source: &str,
+        server_imports: &[ServerImport],
+    ) -> Result<SliceResult, TransformError> {
+        let known = ServerImports::new(server_imports);
+        let (mut module, cm) = parse(source, false)?;
         let line = |pos: BytePos| cm.lookup_char_pos(pos).line;
-        let mut module = Parser::new_from(lexer)
-            .parse_module()
-            .map_err(|e| TransformError {
-                message: format!(
-                    "failed to parse source: line {}: {}",
-                    line(swc_core::common::Spanned::span(&e).lo),
-                    e.into_kind().msg()
-                ),
-            })?;
         split_var_decls(&mut module);
 
         let mut a11y = AccessibilityScanner::new();
         module.visit_with(&mut a11y);
 
         // Classify
-        let classifier = Classifier::classify(&module);
+        let classifier = Classifier::classify_with(&module, &known, true);
 
         if !classifier.errors.is_empty() {
             let lines: Vec<String> = classifier
@@ -515,7 +464,7 @@ impl Transformer {
             });
         }
 
-        let (client_module, rpc) = build_client_module(&module, &classifier.items);
+        let (client_module, rpc) = build_client_module(&module, &classifier.items, &known);
         let client_header = "// [blazefw:client] Auto-generated client bundle.\n";
         let client_js = format!("{}{}", client_header, emit_module(&client_module, cm.clone()));
 
@@ -530,6 +479,97 @@ impl Transformer {
 
         Ok(SliceResult { server_js, client_js, rpc, violations: a11y.violations })
     }
+}
+
+// ---------------------------------------------------------------------------
+// Public: analysis of ordinary files
+// ---------------------------------------------------------------------------
+
+/// What a file imports and which of its exports are server code. The Vite
+/// plugin asks this of the files a `.blazefw` file imports.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Analysis {
+    /// Specifiers loaded at runtime (type-only imports left out).
+    pub imports: Vec<String>,
+    pub server_exports: Vec<String>,
+    /// Holds server code at all, exported or not.
+    pub has_server_code: bool,
+}
+
+pub fn analyze(source: &str, server_imports: &[ServerImport]) -> Result<Analysis, TransformError> {
+    let known = ServerImports::new(server_imports);
+    let (mut module, _) = parse(source, true)?;
+    split_var_decls(&mut module);
+    let classifier = Classifier::classify_with(&module, &known, false);
+    let mut imports = RuntimeImports(vec![]);
+    module.visit_with(&mut imports);
+    imports.0.sort();
+    imports.0.dedup();
+    Ok(Analysis {
+        server_exports: classifier.server_exports(&module, &known),
+        has_server_code: classifier.items.iter().any(|i| i.server)
+            || imports.0.iter().any(|s| known.touches_server(s)),
+        imports: imports.0,
+    })
+}
+
+struct RuntimeImports(Vec<String>);
+
+impl Visit for RuntimeImports {
+    fn visit_import_decl(&mut self, i: &ImportDecl) {
+        let only_types = !i.specifiers.is_empty()
+            && i.specifiers
+                .iter()
+                .all(|s| matches!(s, ImportSpecifier::Named(n) if n.is_type_only));
+        if !i.type_only && !only_types {
+            self.0.push(str_value(&i.src));
+        }
+    }
+    fn visit_named_export(&mut self, e: &NamedExport) {
+        if let (false, Some(src)) = (e.type_only, &e.src) {
+            self.0.push(str_value(src));
+        }
+    }
+    fn visit_export_all(&mut self, e: &ExportAll) {
+        if !e.type_only {
+            self.0.push(str_value(&e.src));
+        }
+    }
+    fn visit_call_expr(&mut self, call: &CallExpr) {
+        let loads = matches!(&call.callee, Callee::Import(_))
+            || matches!(&call.callee, Callee::Expr(e) if matches!(e.as_ref(), Expr::Ident(i) if i.sym.as_ref() == "require"));
+        if let (true, Some(Expr::Lit(Lit::Str(s)))) = (loads, call.args.first().map(|a| a.expr.as_ref())) {
+            self.0.push(str_value(s));
+        }
+        call.visit_children_with(self);
+    }
+}
+
+/// `maybe_plain_ts`: an ordinary `.ts` file may hold `<T>(x: T) => x`, which TSX
+/// mode reads as a tag. Not tried for sliced files, where it would turn a broken
+/// `<div>x` into a type assertion.
+fn parse(source: &str, maybe_plain_ts: bool) -> Result<(Module, Lrc<SourceMap>), TransformError> {
+    let cm: Lrc<SourceMap> = Default::default();
+    let fm = cm.new_source_file(FileName::Anon.into(), source.to_string());
+    let parse_as = |tsx: bool| {
+        let lexer = Lexer::new(
+            Syntax::Typescript(TsSyntax { tsx, decorators: true, ..Default::default() }),
+            Default::default(),
+            StringInput::from(&*fm),
+            None,
+        );
+        Parser::new_from(lexer).parse_module()
+    };
+    parse_as(true)
+        .or_else(|e| if maybe_plain_ts { parse_as(false).map_err(|_| e) } else { Err(e) })
+        .map(|m| (m, cm.clone()))
+        .map_err(|e| TransformError {
+            message: format!(
+                "failed to parse source: line {}: {}",
+                cm.lookup_char_pos(swc_core::common::Spanned::span(&e).lo).line,
+                e.into_kind().msg()
+            ),
+        })
 }
 
 // ---------------------------------------------------------------------------

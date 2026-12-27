@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use swc_core::common::SyntaxContext;
 use swc_core::ecma::ast::{
     CallExpr, Callee, Expr, Ident, ImportDecl, Lit, MemberExpr, MemberProp, TsType, TsTypeAnn,
@@ -13,16 +14,18 @@ pub struct SecretScanner {
     pub triggers: Vec<Trigger>,
     /// See `CapabilityScanner::globals`.
     globals: Option<SyntaxContext>,
+    /// Import specifiers the caller knows lead to server code.
+    server_sources: HashSet<String>,
 }
 
 impl SecretScanner {
     pub fn new() -> Self {
-        Self { triggers: vec![], globals: None }
+        Self { triggers: vec![], globals: None, server_sources: HashSet::new() }
     }
 
     /// Scanner for a module that has been through SWC's resolver.
-    pub fn for_globals(globals: SyntaxContext) -> Self {
-        Self { triggers: vec![], globals: Some(globals) }
+    pub fn for_globals(globals: SyntaxContext, server_sources: HashSet<String>) -> Self {
+        Self { triggers: vec![], globals: Some(globals), server_sources }
     }
 
     fn is_env_global(&self, ident: &Ident) -> bool {
@@ -36,7 +39,7 @@ impl SecretScanner {
     }
 
     fn check_import(&mut self, src: &str) {
-        if is_server_module(src) {
+        if is_server_module(src) || self.server_sources.contains(src) {
             self.triggers.push(Trigger::Server(src.to_string()));
         }
     }

@@ -75,9 +75,7 @@ Given a single mixed file:
 ```tsx
 // components/UserDashboard.blazefw.tsx
 
-import { PrismaClient } from '@prisma/client'; // ← server trigger (DB import)
-
-const db = new PrismaClient();                // built from it, so server too
+import { db } from './db';                    // ← server trigger: ./db opens the database
 
 export async function getUser(id: string) {   // called by UserCard: BoundaryCrossing
   return db.user.findUnique({ where: { id } });
@@ -119,11 +117,36 @@ The Rust `Classifier` runs two passes over every declaration in the file:
 | `BoundaryCrossing` | Server fn called from client | Generates RPC stub automatically |
 | `Mixed` | Both triggers in same fn | Flagged as a compile error |
 
-The compiler reads one file at a time. If `./db` opens the database, the file
-that imports it shows no sign of that, so the Vite plugin stops the build when a
-server module such as `pg` is about to enter the browser bundle through one of
-your own files. A helper file that holds a secret but imports no server module is
-not caught: read secrets from `process.env` inside the function that needs them.
+The compiler reads one file at a time, so for `./db` the Vite plugin looks ahead:
+it follows that import through your own files and into packages, and tells the
+compiler which names lead to server code.
+
+**What stays out of the browser**
+
+- a function in a `.blazefw` file that uses `process`, a `node:*` module or a
+  server package, and the values and imports only it needs
+- anything it imports from your own files that does the same, however many files
+  away, through index files, default and namespace imports
+- a server package is one on the built-in list, or one whose browser build still
+  loads something like `net` or `fs`. Add or remove packages with
+  `blazefw({ packages: { server: [...], browser: [...] } })`
+
+**What stops the build**
+
+- a component that uses server code itself
+- an ordinary file that the browser needs and that also uses a server package.
+  Move the browser half to a file of its own
+
+**What is not caught**
+
+- a secret typed straight into a file that shows no sign of being server code:
+  `export const apiKey = "sk_live_..."`. Nothing sets that string apart from any
+  other. Read secrets from `process.env`
+- a function that needs no server resource but should not be public, such as a
+  pricing rule. It counts as shared code and is sent to the browser
+- files your entry point loads without a `.blazefw` file in between. There a
+  server package stops the build, but `process.env` with a hard-coded fallback
+  next to it does not
 
 ### Server Triggers (detected by `SecretScanner`)
 

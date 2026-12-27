@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use serde::Deserialize;
 use swc_core::common::{Globals, Mark, Span, SyntaxContext, GLOBALS};
 use swc_core::ecma::ast::*;
 use swc_core::ecma::transforms::base::resolver;
@@ -41,6 +42,72 @@ pub struct BoundaryError {
     pub span: Span,
 }
 
+/// What another file or package holds, worked out by the caller (the Vite
+/// plugin), because the compiler only ever sees one file.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ServerImport {
+    /// The specifier as written: `./db`, `redis`.
+    pub source: String,
+    /// Its exports that are server code. `None` means all of them.
+    pub names: Option<Vec<String>>,
+    /// The developer says this one is fine in a browser, whatever the lists say.
+    #[serde(default)]
+    pub browser: bool,
+}
+
+/// Which imported names are server code: the built-in list plus `ServerImport`s.
+pub(crate) struct ServerImports {
+    known: HashMap<String, Option<HashSet<String>>>,
+    browser: HashSet<String>,
+}
+
+impl ServerImports {
+    pub fn new(known: &[ServerImport]) -> Self {
+        Self {
+            known: known
+                .iter()
+                .filter(|k| !k.browser)
+                .map(|k| (k.source.clone(), k.names.as_ref().map(|n| n.iter().cloned().collect())))
+                .collect(),
+            browser: known.iter().filter(|k| k.browser).map(|k| k.source.clone()).collect(),
+        }
+    }
+
+    /// Does importing this at all run server code?
+    pub fn touches_server(&self, source: &str) -> bool {
+        self.all(source) || self.known.contains_key(source)
+    }
+
+    /// Is everything it exports server code?
+    pub fn all(&self, source: &str) -> bool {
+        (is_server_module(source) && !self.browser.contains(source))
+            || matches!(self.known.get(source), Some(None))
+    }
+
+    /// `import { name } from source`
+    pub fn is_server(&self, source: &str, name: &str) -> bool {
+        self.all(source)
+            || matches!(self.known.get(source), Some(Some(names)) if names.contains(name))
+    }
+
+    /// `import * as ns from source`: one server export makes the object unsafe.
+    pub fn namespace(&self, source: &str) -> bool {
+        self.all(source)
+            || matches!(self.known.get(source), Some(Some(names)) if !names.is_empty())
+    }
+
+    fn sources(&self) -> HashSet<String> {
+        self.known.keys().cloned().collect()
+    }
+}
+
+pub(crate) fn export_name(name: &ModuleExportName) -> String {
+    match name {
+        ModuleExportName::Ident(i) => i.sym.to_string(),
+        ModuleExportName::Str(s) => str_value(s),
+    }
+}
+
 /// Everything the transformer needs to know about one top-level statement.
 #[derive(Debug, Clone)]
 pub(crate) struct ItemInfo {
@@ -63,7 +130,16 @@ pub(crate) struct ItemInfo {
     hook: bool,
     /// A function that returns UI. Its result cannot travel over an RPC call.
     pub component: bool,
+    /// The server imports it uses, spelled out for error messages.
+    via: Vec<String>,
     class: bool,
+}
+
+impl ItemInfo {
+    /// ` (`db` from "./db")`, or nothing when the item is server code by itself.
+    fn via(&self) -> String {
+        if self.via.is_empty() { String::new() } else { format!(" ({})", self.via.join(", ")) }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -266,21 +342,28 @@ fn names_exported_elsewhere(module: &Module) -> HashSet<String> {
     names
 }
 
-/// Local names bound by imports of server-only modules.
-fn server_import_names(module: &Module) -> HashSet<String> {
-    let mut names = HashSet::new();
+/// Local names bound by imports of server code, and where each comes from.
+fn server_import_names(module: &Module, known: &ServerImports) -> HashMap<String, String> {
+    let mut names = HashMap::new();
     for item in &module.body {
         let ModuleItem::ModuleDecl(ModuleDecl::Import(i)) = item else { continue };
-        if i.type_only || !is_server_module(&str_value(&i.src)) {
+        if i.type_only {
             continue;
         }
+        let source = str_value(&i.src);
         for s in &i.specifiers {
-            names.insert(match s {
+            let (local, server) = match s {
                 ImportSpecifier::Named(n) if n.is_type_only => continue,
-                ImportSpecifier::Named(n) => n.local.sym.to_string(),
-                ImportSpecifier::Default(d) => d.local.sym.to_string(),
-                ImportSpecifier::Namespace(n) => n.local.sym.to_string(),
-            });
+                ImportSpecifier::Named(n) => {
+                    let name = n.imported.as_ref().map_or(n.local.sym.to_string(), export_name);
+                    (&n.local, known.is_server(&source, &name))
+                }
+                ImportSpecifier::Default(d) => (&d.local, known.is_server(&source, "default")),
+                ImportSpecifier::Namespace(n) => (&n.local, known.namespace(&source)),
+            };
+            if server {
+                names.insert(local.sym.to_string(), source.clone());
+            }
         }
     }
     names
@@ -311,6 +394,13 @@ impl Classifier {
     ///    functions, which are the points where a call crosses the network.
     /// 3. Server functions called from the client side become `BoundaryCrossing`.
     pub fn classify(module: &Module) -> Self {
+        Self::classify_with(module, &ServerImports::new(&[]), true)
+    }
+
+    /// `boundary`: the file is a `.blazefw` one, so calls can cross to the
+    /// server. In an ordinary file nothing can, and whatever uses server code
+    /// is server code.
+    pub(crate) fn classify_with(module: &Module, known: &ServerImports, boundary: bool) -> Self {
         GLOBALS.set(&Globals::new(), || {
             let unresolved = Mark::new();
             let top_level = Mark::new();
@@ -320,12 +410,20 @@ impl Classifier {
                 &module,
                 SyntaxContext::empty().apply_mark(unresolved),
                 SyntaxContext::empty().apply_mark(top_level),
+                known,
+                boundary,
             )
         })
     }
 
-    fn classify_resolved(module: &Module, globals: SyntaxContext, top: SyntaxContext) -> Self {
-        let server_imports = server_import_names(module);
+    fn classify_resolved(
+        module: &Module,
+        globals: SyntaxContext,
+        top: SyntaxContext,
+        known: &ServerImports,
+        may_cross: bool,
+    ) -> Self {
+        let server_imports = server_import_names(module, known);
         let exported_elsewhere = names_exported_elsewhere(module);
 
         // Pass 1 — what each item does by itself
@@ -341,7 +439,7 @@ impl Classifier {
                     hook: false,
                 };
                 let mut cap = CapabilityScanner::for_globals(globals);
-                let mut sec = SecretScanner::for_globals(globals);
+                let mut sec = SecretScanner::for_globals(globals, known.sources());
                 let is_import = matches!(item, ModuleItem::ModuleDecl(ModuleDecl::Import(_)));
                 if !is_import && !is_type_only(item) {
                     item.visit_with(&mut usage);
@@ -359,6 +457,12 @@ impl Classifier {
                 // passes markup on (an email, say), not something React renders.
                 let component = callable && usage.jsx && (capitalised || !is_async(item));
                 let ui = usage.hook || component || (usage.jsx && !callable);
+                let mut via: Vec<String> = usage
+                    .refs
+                    .iter()
+                    .filter_map(|r| Some(format!("`{r}` from \"{}\"", server_imports.get(r)?)))
+                    .collect();
+                via.sort();
                 ItemInfo {
                     kind: None,
                     callable,
@@ -370,8 +474,8 @@ impl Classifier {
                                 | ModuleDecl::ExportDefaultExpr(_)
                         )
                     ) || names.iter().any(|n| exported_elsewhere.contains(n)),
-                    server: sec.is_server_only()
-                        || usage.refs.iter().any(|r| server_imports.contains(r)),
+                    server: sec.is_server_only() || !via.is_empty(),
+                    via,
                     client: cap.is_client(),
                     is_import,
                     span: swc_core::common::Spanned::span(item),
@@ -396,11 +500,26 @@ impl Classifier {
         for item in items.iter().filter(|i| i.server && (i.client || i.hook)) {
             errors.push(BoundaryError {
                 message: format!(
-                    "{} uses both browser and server APIs. Move the server part into its own exported async function and call that.",
-                    describe(item)
+                    "{} uses both browser and server APIs{}. Move the server part into its own exported async function and call that.",
+                    describe(item),
+                    item.via()
                 ),
                 span: item.span,
             });
+        }
+
+        // Nothing renders on the server yet, so a page could never show it.
+        for item in items.iter().filter(|i| may_cross && i.server && i.component && i.exported) {
+            if !(item.client || item.hook) {
+                errors.push(BoundaryError {
+                    message: format!(
+                        "component {} uses server code directly{}, and components run in the browser. Move that into an exported async function and call it from the component.",
+                        describe(item),
+                        item.via()
+                    ),
+                    span: item.span,
+                });
+            }
         }
 
         // Pass 2 — spread server code to its users until nothing changes
@@ -410,14 +529,14 @@ impl Classifier {
                     let item = &items[i];
                     !item.server
                         && !item.is_import
-                        && !item.client
-                        && !item.ui
+                        && (!may_cross || (!item.client && !item.ui))
                         && !is_reexport(&module.body[i])
                         && item.refs.iter().filter_map(|r| index.get(r)).any(|&dep| {
                             let dep = &items[dep];
                             // A plain value may hold a server function: `{ save: saveDraft }`.
                             let may_call = item.callable || item.class || item.names.is_empty();
-                            dep.server && (!dep.callable || (may_call && !dep.exported))
+                            dep.server
+                                && (!may_cross || !dep.callable || (may_call && !dep.exported))
                         })
                 })
                 .collect();
@@ -443,6 +562,8 @@ impl Classifier {
                 }
                 if dep.callable && !dep.component {
                     boundary.insert(dep_index);
+                } else if dep.component && dep.exported {
+                    // Already reported, with or without a user in this file.
                 } else if dep.component {
                     errors.push(BoundaryError {
                         message: format!(
@@ -488,6 +609,68 @@ impl Classifier {
 
         errors.sort_by_key(|e| e.span.lo);
         Self { declarations, errors, items }
+    }
+
+    /// Exported names that are server code. `*` when a package's `export *`
+    /// makes the list unknowable.
+    pub(crate) fn server_exports(&self, module: &Module, known: &ServerImports) -> Vec<String> {
+        let local_imports = server_import_names(module, known);
+        let is_local_server = |name: &str| {
+            local_imports.contains_key(name)
+                || self.items.iter().any(|i| i.server && i.names.iter().any(|n| n == name))
+        };
+        let mut out = vec![];
+        for (item, info) in module.body.iter().zip(&self.items) {
+            match item {
+                ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(_)) if info.server => {
+                    out.extend(info.names.iter().cloned());
+                }
+                ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultDecl(_)) if info.server => {
+                    out.push("default".into());
+                }
+                ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultExpr(e)) => {
+                    let forwarded = matches!(unwrap_expr(&e.expr), Expr::Ident(i) if is_local_server(i.sym.as_ref()));
+                    if info.server || forwarded {
+                        out.push("default".into());
+                    }
+                }
+                ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(e)) if !e.type_only => {
+                    let source = e.src.as_ref().map(|s| str_value(s));
+                    for s in &e.specifiers {
+                        match s {
+                            ExportSpecifier::Named(n) if !n.is_type_only => {
+                                let orig = export_name(&n.orig);
+                                let server = match &source {
+                                    Some(src) => known.is_server(src, &orig),
+                                    None => is_local_server(&orig),
+                                };
+                                if server {
+                                    out.push(n.exported.as_ref().map_or(orig, export_name));
+                                }
+                            }
+                            ExportSpecifier::Namespace(n)
+                                if source.as_ref().is_some_and(|src| known.namespace(src)) =>
+                            {
+                                out.push(export_name(&n.name));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                ModuleItem::ModuleDecl(ModuleDecl::ExportAll(e)) if !e.type_only => {
+                    let source = str_value(&e.src);
+                    if known.all(&source) {
+                        out.push("*".into());
+                    } else if let Some(Some(names)) = known.known.get(&source) {
+                        out.extend(names.iter().filter(|n| *n != "default").cloned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
     }
 
     pub fn names_of_kind(&self, kind: &DeclKind) -> HashSet<&str> {

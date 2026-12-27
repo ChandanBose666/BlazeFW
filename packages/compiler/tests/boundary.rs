@@ -2,7 +2,7 @@
 //! plausibly write; the assertions are about the bundle text, because that is
 //! what a visitor can read.
 
-use compiler::slicer::{SliceResult, Transformer};
+use compiler::slicer::{analyze, ServerImport, SliceResult, Transformer};
 
 fn slice(source: &str) -> SliceResult {
     Transformer::transform(source).expect("transform should succeed")
@@ -282,7 +282,6 @@ fn only_functions_the_browser_may_call_are_listed() {
 function sign(id: string) { return process.env.JWT + id; }
 export async function login(id: string) { return sign(id); }
 export const KEY = process.env.KEY;
-export function Mail() { return <p>{process.env.SITE}</p>; }
 "#,
     );
     let names: Vec<_> = r.rpc.iter().map(|f| f.name.as_str()).collect();
@@ -303,4 +302,111 @@ fn accessibility_problems_come_back_with_the_bundles() {
     let r = slice("export function A() { return <img src='a.png' />; }");
     assert_eq!(r.violations.len(), 1);
     assert_eq!(r.violations[0].rule, "missing-alt");
+}
+
+// --- imports that lead to server code -------------------------------------
+
+fn known(source: &str, names: Option<&[&str]>) -> ServerImport {
+    ServerImport {
+        source: source.into(),
+        names: names.map(|n| n.iter().map(|s| s.to_string()).collect()),
+        browser: false,
+    }
+}
+
+const README_EXAMPLE: &str = r#"
+import { db } from './db';
+export async function getUser(id: string) { return db.user.findUnique({ where: { id } }); }
+export function UserCard({ userId }: { userId: string }) {
+    window.analytics.track('view');
+    return <button onClick={() => getUser(userId)}>Load User</button>;
+}
+"#;
+
+#[test]
+fn the_readme_example_splits_once_the_import_is_known() {
+    let r = Transformer::transform_with(README_EXAMPLE, &[known("./db", Some(&["db"]))]).unwrap();
+    assert_hidden(&r.client_js, &["findUnique", "./db"]);
+    assert!(r.client_js.contains("__blazefw_rpc(") && r.client_js.contains("UserCard"));
+    assert!(r.server_js.contains("findUnique") && !r.server_js.contains("UserCard"));
+}
+
+#[test]
+fn only_the_server_names_of_a_file_are_held_back() {
+    let r = Transformer::transform_with(
+        r#"
+import { db, format as fmt } from './lib';
+export async function q() { return db.all(); }
+export function A() { return <p onClick={() => q()}>{fmt(1)}</p>; }
+"#,
+        &[known("./lib", Some(&["db"]))],
+    )
+    .unwrap();
+    assert!(r.client_js.contains("import { format as fmt } from './lib'"), "{}", r.client_js);
+}
+
+#[test]
+fn a_component_using_a_server_import_is_an_error() {
+    for body in ["window.x = db;", "useState(db);", ""] {
+        let src = format!(
+            "import {{ db }} from './db';\nexport function A() {{ {body} return <p>{{db.name}}</p>; }}"
+        );
+        let e = Transformer::transform_with(&src, &[known("./db", Some(&["db"]))])
+            .expect_err("must be refused")
+            .to_string();
+        assert!(e.contains("`A`") && e.contains("line 2"), "{e}");
+        assert_eq!(e.matches("line ").count(), 1, "said once: {e}");
+        assert!(e.contains("(`db` from \"./db\")"), "says how it knows: {e}");
+    }
+}
+
+#[test]
+fn a_bare_import_of_a_server_file_is_dropped() {
+    let r = Transformer::transform_with(
+        "import './connect';\nimport './style.css';\nexport const a = 1;",
+        &[known("./connect", Some(&[]))],
+    )
+    .unwrap();
+    assert!(!r.client_js.contains("connect") && r.client_js.contains("style.css"));
+}
+
+#[test]
+fn a_package_marked_for_the_browser_is_left_alone() {
+    let hint = ServerImport { source: "stripe".into(), names: None, browser: true };
+    let src = "import S from 'stripe';\nexport function a() { return new S('pk'); }";
+    let r = Transformer::transform_with(src, &[hint]).unwrap();
+    assert!(r.client_js.contains("stripe"));
+    assert!(r.rpc.is_empty());
+}
+
+#[test]
+fn an_ordinary_file_reports_its_server_exports() {
+    let a = analyze(
+        r#"
+import Redis from 'ioredis';
+import type { X } from './types';
+import { log } from './log';
+const client = new Redis('redis://secret');
+const read = <T>(key: string): Promise<T> => client.get(key) as Promise<T>;
+export const db = { read };
+export const getAll = async () => { const m = await import('./more'); return m.all(await read('k')); };
+export const format = (n: number) => log(n.toFixed(2));
+export const mode = process.env.NODE_ENV;
+export default db;
+export { client as raw, format as fmt };
+"#,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(a.server_exports, ["db", "default", "getAll", "raw"]);
+    assert_eq!(a.imports, ["./log", "./more", "ioredis"]);
+    assert!(a.has_server_code);
+}
+
+#[test]
+fn server_exports_pass_through_index_files() {
+    let hints = [known("./db", Some(&["db", "default"])), known("some-pkg", None)];
+    let src = "export { db as database, other } from './db';\nexport * from './db';\nexport * as all from './db';";
+    assert_eq!(analyze(src, &hints).unwrap().server_exports, ["all", "database", "db"]);
+    assert_eq!(analyze("export * from 'some-pkg';", &hints).unwrap().server_exports, ["*"]);
 }

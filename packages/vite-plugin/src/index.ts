@@ -10,7 +10,7 @@ import {
   sendJson,
   toPositional,
 } from "./rpc.js";
-import { isServerModule } from "./server-modules.js";
+import { ServerGraph, type PackageOptions } from "./server-graph.js";
 
 export interface BlazefwPluginOptions {
   /**
@@ -42,6 +42,12 @@ export interface BlazefwPluginOptions {
    * @default true
    */
   a11y?: boolean;
+  /**
+   * The plugin works out by itself which packages only run on a server. Correct
+   * it here: `server` keeps more packages out of the browser, `browser` allows
+   * one it took for a server package.
+   */
+  packages?: PackageOptions;
 }
 
 const DEFAULT_PATTERN = /\.blazefw\.tsx?$/;
@@ -65,6 +71,7 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
     sidecar = true,
     inspector = true,
     a11y = true,
+    packages,
   } = options;
 
   const pattern = include ?? DEFAULT_PATTERN;
@@ -82,6 +89,9 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
   // Sliced result per file. The source is kept with it because other plugins
   // hand the browser and server builds different code (React's refresh hooks).
   const cache = new Map<string, { source: string; sliced: SliceResult }>();
+
+  // The ordinary files each .blazefw file's split depends on.
+  const helpersOf = new Map<string, string[]>();
 
   // Every server function the browser may call, and the file it lives in.
   const endpoints = new Map<string, { file: string; fn: RpcFunction }>();
@@ -102,6 +112,7 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
 
   let isBuild = false;
   let isSSRBuild = false;
+  let graph: ServerGraph;
 
   return {
     name: "blazefw-compiler",
@@ -109,23 +120,25 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
     // the compiler needs both to tell a component from a server function.
     enforce: "pre",
 
-    // The compiler sees one file at a time, so it can't know that `./db` opens
-    // a database. Vite can: stop the build when a server module is about to
-    // enter the browser bundle through one of the app's own files.
-    resolveId(source, importer, options) {
+    // `transform` keeps server code out of every .blazefw file. What is left is
+    // an ordinary file that the browser needs and that also uses a server
+    // package. Nothing can split that, so stop the build.
+    async resolveId(source, importer, options) {
       if (source === RUNTIME_ID) return RESOLVED_RUNTIME_ID;
-      if (options?.ssr || !importer || !isServerModule(source)) return null;
-      if (/[\\/]node_modules[\\/]/.test(importer)) return null;
+      if (options?.ssr || !importer || /^[./\0]/.test(source)) return null;
+      const file = importer.split("?")[0]!;
+      if (/[\\/]node_modules[\\/]/.test(file)) return null;
+      if (!(await graph.isServerPackage(source, file))) return null;
       // The dependency pre-scan reads files before they are sliced.
       if ((options as { scan?: boolean } | undefined)?.scan) {
         return { id: source, external: true };
       }
-      const file = importer.split("?")[0]!;
       this.error(
         `[blazefw] ${file} imports "${source}", which only works on the server, ` +
           `but this file is part of the browser bundle.\n` +
-          `Import "${source}" in the .blazefw.tsx file that uses it. The compiler ` +
-          `then keeps that code on the server.`,
+          `Only server functions in .blazefw files may use it. If the browser needs ` +
+          `something else from this file, move that to a file of its own. If "${source}" ` +
+          `does work in browsers, add it to the plugin's packages.browser option.`,
       );
     },
 
@@ -183,14 +196,30 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
     configResolved(config) {
       isBuild = config.command === "build";
       isSSRBuild = Boolean(config.build.ssr);
+      const resolve = config.createResolver();
+      graph = new ServerGraph(
+        // Not as SSR: what matters is what the browser would get.
+        (source, importer) => resolve(source, importer, false, false),
+        (file) => pattern.test(file),
+        packages,
+      );
     },
 
     // Tell Vite this plugin handles its own HMR invalidation.
-    handleHotUpdate({ file, server }) {
+    handleHotUpdate({ file, modules, server }) {
       if (pattern.test(file)) {
         cache.delete(file);
         server.ws.send({ type: "full-reload" });
+        return;
       }
+      // Vite only refreshes the import URLs of files that use a changed helper.
+      // Naming those files here makes it split them again.
+      const users = [...helpersOf].filter(([, helpers]) => helpers.includes(file));
+      if (users.length === 0) return;
+      return [
+        ...modules,
+        ...users.flatMap(([user]) => [...(server.moduleGraph.getModulesByFile(user) ?? [])]),
+      ];
     },
 
     async transform(code, id, options) {
@@ -198,13 +227,20 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
 
       const isSSR = options?.ssr ?? false;
 
+      const file = id.split("?")[0]!;
+      const { known, files } = await graph.serverImports(file, code);
+      // A helper that starts or stops using a server package changes the split.
+      for (const helper of files) this.addWatchFile(helper);
+      helpersOf.set(file, files);
+      const source = JSON.stringify([code, known]);
+
       // Use cached result if available (avoids re-running the compiler
       // on every module graph re-evaluation within the same build).
       let entry = cache.get(id);
-      if (entry?.source !== code) {
-        entry = { source: code, sliced: await sliceSource(code) };
+      if (entry?.source !== source) {
+        entry = { source, sliced: await sliceSource(code, known) };
         cache.set(id, entry);
-        registerEndpoints(id.split("?")[0]!, entry.sliced.rpc);
+        registerEndpoints(file, entry.sliced.rpc);
         // Warnings, not errors: a rule can be wrong about a wrapped component.
         for (const v of a11y ? entry.sliced.violations : []) {
           this.warn(`[blazefw] <${v.element}>: ${v.message} (${v.rule}, WCAG ${v.wcag})`);

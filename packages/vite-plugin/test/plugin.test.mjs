@@ -86,17 +86,194 @@ ${COMPONENT}`,
   assert.match(js, /getUser/);
 });
 
-test("a server module reached through a helper file stops the build", async () => {
+const SECRET = "postgres://admin:hunter2@db/prod";
+const DB = `import pg from "pg";\nexport const db = new pg.Pool({ connectionString: "${SECRET}" });`;
+const useDb = (statement, expr = "db") => `${statement}
+export async function getUser(id: string) { return ${expr}.query(id); }
+${COMPONENT}`;
+
+// Every way of reaching a helper file that opens a database.
+for (const [name, files] of Object.entries({
+  "a named import": { "App.blazefw.tsx": useDb(`import { db } from "./db";`), "db.ts": DB },
+  "a renamed import": { "App.blazefw.tsx": useDb(`import { db as d } from "./db";`, "d"), "db.ts": DB },
+  "a namespace import": { "App.blazefw.tsx": useDb(`import * as store from "./db";`, "store.db"), "db.ts": DB },
+  "a default import": {
+    "App.blazefw.tsx": useDb(`import db from "./db";`),
+    "db.ts": DB.replace("export const db =", "const db =") + "\nexport default db;",
+  },
+  "an index file": {
+    "App.blazefw.tsx": useDb(`import { db } from "./lib";`),
+    "lib/index.ts": `export * from "./db"; export { x } from "./x";`,
+    "lib/db.ts": DB,
+    "lib/x.ts": `export const x = 1;`,
+  },
+  "two files, with the password in the first": {
+    "App.blazefw.tsx": useDb(`import { db } from "./db";`),
+    "db.ts": `import { connect } from "./connect"; export const db = connect("${SECRET}");`,
+    "connect.ts": `import pg from "pg"; export const connect = (url: string) => new pg.Pool({ connectionString: url });`,
+  },
+  "files that import each other": {
+    "App.blazefw.tsx": useDb(`import { db } from "./a";`),
+    "a.ts": `import { open } from "./b"; export const url = "${SECRET}"; export const db = open();`,
+    "b.ts": `import pg from "pg"; import { url } from "./a"; export const open = () => new pg.Pool({ connectionString: url });`,
+  },
+  "a helper that reads the environment": {
+    "App.blazefw.tsx": useDb(`import { db } from "./db";`),
+    "db.ts": `const url = process.env.DB ?? "${SECRET}"; export const db = { query: (q: string) => url + q };`,
+  },
+})) {
+  test(`a database in a helper file stays on the server: ${name}`, async () => {
+    const js = await bundle({ "main.tsx": MAIN, ...files });
+    assert.ok(!js.includes("hunter2"), "the password is in the bundle");
+    assert.match(js, /__blazefw_rpc\("\/api\/__blazefw\/getUser"/);
+  });
+}
+
+test("a site with an index.html builds", async () => {
+  const config = app({
+    "index.html": `<div id="root"></div><script type="module" src="/main.tsx"></script>`,
+    "main.tsx": MAIN,
+    "App.blazefw.tsx": useDb(`import { db } from "./db";`),
+    "db.ts": DB,
+  });
+  await build(config);
+  const assets = join(config.root, "dist", "assets");
+  const js = readdirSync(assets).map((f) => readFileSync(join(assets, f), "utf8")).join("\n");
+  assert.ok(js.includes("getUser") && !js.includes("hunter2"));
+});
+
+test("a component may use the browser half of a mixed app", async () => {
+  const js = await bundle({
+    "main.tsx": MAIN,
+    "App.blazefw.tsx": `import { db } from "./db";
+import { title } from "./title";
+export async function getUser(id: string) { return db.query(title(id)); }
+export function App() { return <button onClick={() => getUser("1")}>{title("Load")}</button>; }
+declare const h: any;`,
+    "db.ts": DB,
+    "title.ts": `export const title = (s: string) => "shown:" + s;`,
+  });
+  assert.ok(!js.includes("hunter2"));
+  assert.match(js, /shown:/);
+});
+
+test("a component that uses a server helper itself stops the build", async () => {
   await assert.rejects(
     bundle({
       "main.tsx": MAIN,
       "App.blazefw.tsx": `import { db } from "./db";
+declare const h: any;
+export function App() { return <p>{db.query("1")}</p>; }`,
+      "db.ts": DB,
+    }),
+    (e) => /`App`/.test(e.message) && /\.\/db/.test(e.message),
+  );
+});
+
+test("an ordinary file with a browser half and a server half stops the build", async () => {
+  await assert.rejects(
+    bundle({
+      "main.tsx": MAIN,
+      "App.blazefw.tsx": `import { db, label } from "./db";
+declare const h: any;
 export async function getUser(id: string) { return db.query(id); }
-${COMPONENT}`,
-      "db.ts": `import pg from "pg";\nexport const db = new pg.Pool({ connectionString: "postgres://admin:hunter2@db/prod" });`,
+export function App() { return <button onClick={() => getUser("1")}>{label}</button>; }`,
+      "db.ts": `${DB}\nexport const label = "Load";`,
     }),
     /db\.ts imports "pg", which only works on the server/,
   );
+});
+
+test("an ordinary file outside the split that uses a server package stops the build", async () => {
+  await assert.rejects(
+    bundle({ "main.tsx": `import { db } from "./db"; console.log(db);`, "db.ts": DB }),
+    /db\.ts imports "pg", which only works on the server/,
+  );
+});
+
+// A package nobody listed. It opens a socket, two files in.
+const ACME = {
+  "node_modules/acme-db/package.json": `{"name":"acme-db","type":"module","main":"index.js"}`,
+  "node_modules/acme-db/index.js": `export { open } from "./socket.js";`,
+  "node_modules/acme-db/socket.js": `import net from "net"; export const open = (url) => ({ query: (q) => net.connect(url + q) });`,
+  "App.blazefw.tsx": useDb(`import { db } from "./db";`),
+  "db.ts": `import { open } from "acme-db"; export const db = open("${SECRET}");`,
+  "main.tsx": MAIN,
+};
+
+test("a package that isn't on the list is recognised by what it loads", async () => {
+  assert.ok(!(await bundle(ACME)).includes("hunter2"));
+});
+
+test("a package with a browser version is left alone", async () => {
+  const js = await bundle({
+    ...ACME,
+    "node_modules/acme-db/package.json": `{"name":"acme-db","type":"module","main":"index.js","browser":{"./socket.js":"./web.js"}}`,
+    "node_modules/acme-db/web.js": `export const open = (url) => ({ query: (q) => "web:" + url + q });`,
+    "App.blazefw.tsx": `import { db } from "./db";
+declare const h: any;
+export function App() { return <p>{db.query("1")}</p>; }`,
+  });
+  assert.match(js, /web:/);
+});
+
+test("the packages option overrides the guess, both ways", async () => {
+  const quiet = {
+    ...ACME,
+    "node_modules/acme-db/socket.js": `export const open = (url) => ({ query: (q) => "quiet:" + url + q });`,
+  };
+  // Nothing in this package says "server", so only the app can.
+  assert.ok((await bundle(quiet)).includes("quiet:"));
+  const js = await bundle(quiet, { packages: { server: ["acme-db"] } });
+  assert.ok(!js.includes("quiet:") && !js.includes("hunter2"));
+
+  const direct = {
+    "main.tsx": MAIN,
+    "App.blazefw.tsx": `import { sign } from "jsonwebtoken";
+declare const h: any;
+export function App() { return <p>{sign("1")}</p>; }`,
+    "node_modules/jsonwebtoken/package.json": `{"name":"jsonwebtoken","type":"module","main":"index.js"}`,
+    "node_modules/jsonwebtoken/index.js": `export const sign = (x) => "signed:" + x;`,
+  };
+  await assert.rejects(bundle(direct), /jsonwebtoken/);
+  assert.match(await bundle(direct, { packages: { browser: ["jsonwebtoken"] } }), /signed:/);
+});
+
+test("dev: a helper that starts using a database moves to the server", async () => {
+  const config = app({
+    "node_modules/acme-db/package.json": ACME["node_modules/acme-db/package.json"],
+    "node_modules/acme-db/index.js": `import net from "net"; export const open = () => ({ query: (q) => typeof net.connect + " row " + q });`,
+    "Dev.blazefw.tsx": useDb(`import { db } from "./db";`),
+    "db.ts": `export const db = { query: (q: string) => "plain" + q };`,
+  });
+  const dev = await createServer({
+    ...config,
+    server: { port: 0, host: "127.0.0.1", ws: false },
+    optimizeDeps: { noDiscovery: true },
+  });
+  await dev.listen();
+  try {
+    const browserCode = async () => (await dev.transformRequest("/Dev.blazefw.tsx")).code;
+    assert.match(await browserCode(), /\.\/db|\/db\.ts/);
+    const helper = join(config.root, "db.ts");
+    writeFileSync(helper, `import { open } from "acme-db"; export const db = open();`);
+    dev.watcher.emit("change", helper);
+    for (let i = 0; i < 50 && !/__blazefw_rpc/.test(await browserCode()); i++) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    const code = await browserCode();
+    assert.match(code, /__blazefw_rpc\("\/api\/__blazefw\/getUser"/);
+    assert.doesNotMatch(code, /db\.ts/);
+    // And the button works: the call reaches the database through the helper.
+    const res = await fetch(`http://127.0.0.1:${dev.httpServer.address().port}/api/__blazefw/getUser`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: "7" }),
+    });
+    assert.deepEqual([res.status, await res.json()], [200, "function row 7"]);
+  } finally {
+    await dev.close();
+  }
 });
 
 test("compiler errors name the file, the line and the function", async () => {

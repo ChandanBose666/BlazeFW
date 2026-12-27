@@ -48,6 +48,7 @@ function compile(_source) {
 }
 
 exports.compile = compile;
+exports.analyze = compile;
 `,
 );
 
@@ -65,7 +66,8 @@ writeFileSync(
  *
  * This declaration covers both the real wasm-pack build and the CI stub.
  */
-export function compile(source: string): string;
+export function compile(source: string, server_imports?: string | null): string;
+export function analyze(source: string, server_imports?: string | null): string;
 `,
 );
 

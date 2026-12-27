@@ -23,9 +23,25 @@ pub fn __blazefw_compiler_init() {
 /// plugin reports it as a build error) — it does not panic.
 ///
 /// Used by the Vite plugin when the native Rust binary is unavailable (e.g. Vercel CI).
+///
+/// `server_imports` is optional JSON, as for the CLI's `--server-imports`.
 #[wasm_bindgen]
-pub fn compile(source: &str) -> Result<String, JsValue> {
-    let result = slicer::transformer::Transformer::transform(source)
+pub fn compile(source: &str, server_imports: Option<String>) -> Result<String, JsValue> {
+    slicer::Transformer::transform_with(source, &parse_server_imports(server_imports)?)
+        .map(|r| r.to_json().to_string())
+        .map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// WASM counterpart of the CLI's `--analyze`.
+#[wasm_bindgen]
+pub fn analyze(source: &str, server_imports: Option<String>) -> Result<String, JsValue> {
+    let analysis = slicer::analyze(source, &parse_server_imports(server_imports)?)
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
-    Ok(result.to_json().to_string())
+    serde_json::to_string(&analysis).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+fn parse_server_imports(json: Option<String>) -> Result<Vec<slicer::ServerImport>, JsValue> {
+    json.map_or(Ok(vec![]), |j| {
+        serde_json::from_str(&j).map_err(|e| JsValue::from_str(&format!("server imports: {e}")))
+    })
 }
