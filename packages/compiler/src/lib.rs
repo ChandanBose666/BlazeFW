@@ -17,7 +17,7 @@ pub fn __blazefw_compiler_init() {
 /// WASM entry point — mirrors the CLI binary's stdin/stdout contract.
 ///
 /// Accepts a JavaScript/TypeScript (`.blazefw.tsx`) source string and returns
-/// a JSON object: `{ "server_js": "...", "client_js": "..." }`.
+/// a JSON object: `{ "server_js": "...", "client_js": "...", "rpc": [...] }`.
 ///
 /// On a parse error it throws a `string` describing the failure (the Vite
 /// plugin reports it as a build error) — it does not panic.
@@ -27,9 +27,5 @@ pub fn __blazefw_compiler_init() {
 pub fn compile(source: &str) -> Result<String, JsValue> {
     let result = slicer::transformer::Transformer::transform(source)
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
-    serde_json::to_string(&serde_json::json!({
-        "server_js": result.server_js,
-        "client_js": result.client_js,
-    }))
-    .map_err(|e| JsValue::from_str(&e.to_string()))
+    Ok(result.to_json().to_string())
 }

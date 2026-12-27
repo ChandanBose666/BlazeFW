@@ -1,0 +1,68 @@
+import type { IncomingMessage, ServerResponse } from "node:http";
+import type { RpcFunction } from "./bridge.js";
+
+export const RPC_PREFIX = "/api/__blazefw/";
+
+/** Module the generated client code imports its caller from. */
+export const RUNTIME_ID = "virtual:blazefw/rpc";
+export const RESOLVED_RUNTIME_ID = "\0" + RUNTIME_ID;
+
+/**
+ * The browser half of the wire contract in packages/server/README.md:
+ * POST, JSON object of named args, raw JSON result, `{ error }` on failure.
+ */
+export const RUNTIME_CODE = `
+export async function __blazefw_rpc(path, args) {
+  const name = path.slice(path.lastIndexOf("/") + 1);
+  const res = await fetch(path, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(args),
+  });
+  const text = await res.text();
+  let body;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    throw new Error("[blazefw] " + name + "(): no BlazeFW server answered at " + path + " (HTTP " + res.status + ")");
+  }
+  if (!res.ok) {
+    throw new Error("[blazefw] " + name + "() failed on the server: " + (body?.error?.message ?? "HTTP " + res.status));
+  }
+  return body;
+}
+`;
+
+/** The endpoint name in a request URL, or `null` for any other path. */
+export function endpointName(url: string | undefined): string | null {
+  const path = url?.split("?")[0] ?? "";
+  return path.startsWith(RPC_PREFIX) ? path.slice(RPC_PREFIX.length) : null;
+}
+
+/** Turns named wire args back into the real function's argument list. */
+export function toPositional(fn: RpcFunction, args: Record<string, unknown>): unknown[] {
+  return fn.params.flatMap((p) => {
+    const value = args[p.name];
+    return p.rest ? (Array.isArray(value) ? value : []) : [value];
+  });
+}
+
+export function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  res.statusCode = status;
+  res.setHeader("content-type", "application/json");
+  res.end(JSON.stringify(body ?? null));
+}
+
+/** The request's JSON object, or `null` if it isn't one. */
+export async function readArgs(req: IncomingMessage): Promise<Record<string, unknown> | null> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) chunks.push(chunk as Buffer);
+  try {
+    const args: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    return typeof args === "object" && args !== null && !Array.isArray(args)
+      ? (args as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}

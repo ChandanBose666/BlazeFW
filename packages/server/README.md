@@ -15,6 +15,8 @@ Surveyed read-only: `packages/compiler/src/` (slicer/transformer.rs),
 
 ### 1. What do the generated stubs actually call?
 
+*(True on the survey date. The compiler now emits the contract in section 2.)*
+
 **Nothing yet.** The transformer (`packages/compiler/src/slicer/transformer.rs`,
 `build_rpc_stub_body`) replaces a `BoundaryCrossing` function body with:
 
@@ -58,19 +60,17 @@ export async function getUser(id) {
 
 ### Compiler integration gaps
 
-- The compiler does not yet emit a fetch-based RPC stub (only the throwing
-  placeholder), so nothing client-side calls this server automatically.
-  `// TODO(phase1.5): emit real fetch stubs + generate registry from compiler manifest`
-- The vite-plugin defines no constant for the API prefix; when stub emission
-  lands, the prefix must be shared between compiler output and this server.
-- **Phase 4 fallback taken (2026-06-10):** because the generated client stub
-  throws instead of fetching, the demo round trip in `apps/web/src/main.ts`
-  calls the route manually via a hand-written `__blazefw_rpc(path, args)`
-  helper with the exact documented wire shape (`POST` + JSON args object,
-  raw JSON return). When the compiler emits real stubs, the demo helper
-  should be deleted and the generated code used instead. The demo app is
-  also vanilla TS (no React), so the "component" is a plain button — no
-  `.blazefw.tsx` file is routed through the slicer for this round trip.
+- The compiler emits the contract above, and its JSON output lists every
+  endpoint with its parameter names (`rpc`). The server half of a file exports
+  the matching functions as `__blazefw_functions`.
+- `vite dev` answers these calls itself, from `@blazefw/vite-plugin`.
+- **Missing:** a production server entry. Nothing builds the server halves or
+  registers them here, so `registerServerFn` is still called by hand.
+  `// TODO(phase1.5): generate registry from compiler manifest`
+- **Missing:** this server accepts any content type and does not check
+  arguments or who is calling. Every function in the registry is public.
+- The demo in `apps/web/src/main.ts` still calls the route by hand and has no
+  `.blazefw.tsx` file.
 
 ## Running in dev
 

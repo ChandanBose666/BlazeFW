@@ -11,6 +11,13 @@ const require = createRequire(import.meta.url);
 export interface SliceResult {
   server_js: string;
   client_js: string;
+  /** Functions the client bundle calls over the network. */
+  rpc: RpcFunction[];
+}
+
+export interface RpcFunction {
+  name: string;
+  params: { name: string; rest: boolean }[];
 }
 
 // ---------------------------------------------------------------------------

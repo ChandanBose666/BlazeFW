@@ -1,5 +1,15 @@
 import type { Plugin } from "vite";
-import { sliceSource } from "./bridge.js";
+import { sliceSource, type RpcFunction, type SliceResult } from "./bridge.js";
+import {
+  endpointName,
+  readArgs,
+  RESOLVED_RUNTIME_ID,
+  RPC_PREFIX,
+  RUNTIME_CODE,
+  RUNTIME_ID,
+  sendJson,
+  toPositional,
+} from "./rpc.js";
 import { isServerModule } from "./server-modules.js";
 
 export interface BlazefwPluginOptions {
@@ -70,8 +80,29 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
   void sidecar;
   void a11y;
 
-  // Cache keyed by file id → sliced result, cleared on each hot-reload.
-  const cache = new Map<string, { server_js: string; client_js: string }>();
+  // Sliced result per file. The source is kept with it because other plugins
+  // hand the browser and server builds different code (React's refresh hooks).
+  const cache = new Map<string, { source: string; sliced: SliceResult }>();
+
+  // Every server function the browser may call, and the file it lives in.
+  const endpoints = new Map<string, { file: string; fn: RpcFunction }>();
+
+  function registerEndpoints(file: string, functions: RpcFunction[]): void {
+    for (const [name, e] of endpoints) if (e.file === file) endpoints.delete(name);
+    for (const fn of functions) {
+      const other = endpoints.get(fn.name);
+      if (other) {
+        throw new Error(
+          `[blazefw] two server functions are called "${fn.name}": one in ${other.file}, ` +
+            `one in ${file}. They would share the address ${RPC_PREFIX}${fn.name}, so rename one.`,
+        );
+      }
+      endpoints.set(fn.name, { file, fn });
+    }
+  }
+
+  let isBuild = false;
+  let isSSRBuild = false;
 
   return {
     name: "blazefw-compiler",
@@ -83,6 +114,7 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
     // a database. Vite can: stop the build when a server module is about to
     // enter the browser bundle through one of the app's own files.
     resolveId(source, importer, options) {
+      if (source === RUNTIME_ID) return RESOLVED_RUNTIME_ID;
       if (options?.ssr || !importer || !isServerModule(source)) return null;
       if (/[\\/]node_modules[\\/]/.test(importer)) return null;
       // The dependency pre-scan reads files before they are sliced.
@@ -96,6 +128,62 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
           `Import "${source}" in the .blazefw.tsx file that uses it. The compiler ` +
           `then keeps that code on the server.`,
       );
+    },
+
+    load(id) {
+      return id === RESOLVED_RUNTIME_ID ? RUNTIME_CODE : null;
+    },
+
+    // In dev, answer the calls here by running the function's server half.
+    // Names this app doesn't define fall through, so a `server.proxy` entry for
+    // a separate @blazefw/server keeps working.
+    configureServer(server) {
+      server.middlewares.use(async (req, res, next) => {
+        const endpoint = endpoints.get(endpointName(req.url) ?? "");
+        if (!endpoint) return next();
+        const { file, fn } = endpoint;
+        try {
+          if (req.method !== "POST") {
+            return sendJson(res, 405, { error: { message: "Use POST", fn: fn.name } });
+          }
+          // A cross-site form can't send this type without a preflight.
+          if (!/^application\/json\b/.test(req.headers["content-type"] ?? "")) {
+            return sendJson(res, 415, { error: { message: "Send application/json", fn: fn.name } });
+          }
+          const args = await readArgs(req);
+          if (!args) {
+            return sendJson(res, 400, {
+              error: { message: "Request body must be a JSON object of named args", fn: fn.name },
+            });
+          }
+          const mod = await server.ssrLoadModule(file);
+          const impl = mod["__blazefw_functions"]?.[fn.name] ?? mod["default"];
+          sendJson(res, 200, await impl(...toPositional(fn, args)));
+        } catch (cause) {
+          // The terminal gets the details; the browser doesn't, as in production.
+          const err = cause instanceof Error ? cause : new Error(String(cause));
+          server.ssrFixStacktrace(err);
+          server.config.logger.error(`[blazefw] ${fn.name}() threw\n${err.stack ?? err.message}`);
+          sendJson(res, 500, { error: { message: "Internal server error", fn: fn.name } });
+        }
+      });
+    },
+
+    // A static build has nothing to answer these calls. Say so while someone
+    // is looking, not when a visitor presses the button.
+    closeBundle() {
+      if (endpoints.size > 0 && isBuild && !isSSRBuild) {
+        console.warn(
+          `[blazefw] this build calls ${endpoints.size} server function(s): ` +
+            `${[...endpoints.keys()].join(", ")}. Something must answer POST ${RPC_PREFIX}<name>, ` +
+            `or those calls fail. Static hosting alone won't.`,
+        );
+      }
+    },
+
+    configResolved(config) {
+      isBuild = config.command === "build";
+      isSSRBuild = Boolean(config.build.ssr);
     },
 
     // Tell Vite this plugin handles its own HMR invalidation.
@@ -113,14 +201,20 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
 
       // Use cached result if available (avoids re-running the compiler
       // on every module graph re-evaluation within the same build).
-      let sliced = cache.get(id);
-      if (!sliced) {
-        sliced = await sliceSource(code);
-        cache.set(id, sliced);
+      let entry = cache.get(id);
+      if (entry?.source !== code) {
+        entry = { source: code, sliced: await sliceSource(code) };
+        cache.set(id, entry);
+        registerEndpoints(id.split("?")[0]!, entry.sliced.rpc);
       }
+      const { sliced } = entry;
 
       return {
-        code: isSSR ? sliced.server_js : sliced.client_js,
+        code: isSSR
+          ? sliced.server_js
+          : sliced.rpc.length > 0
+            ? `import { __blazefw_rpc } from "${RUNTIME_ID}";\n${sliced.client_js}`
+            : sliced.client_js,
         // No source map yet — will be added once the Rust codegen emits them.
         map: null,
       };

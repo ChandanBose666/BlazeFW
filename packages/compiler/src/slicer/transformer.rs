@@ -38,9 +38,35 @@ pub struct SliceResult {
     /// JavaScript for the client bundle — no server secrets,
     /// BoundaryCrossing functions replaced with RPC stubs.
     pub client_js: String,
+    /// Functions the client bundle calls over the network, in source order.
+    pub rpc: Vec<RpcFunction>,
+}
+
+/// One endpoint: `POST /api/__blazefw/<name>` with a JSON object of named args.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct RpcFunction {
+    pub name: String,
+    pub params: Vec<RpcParam>,
+}
+
+/// How a named argument maps back to a position in the real function.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct RpcParam {
+    pub name: String,
+    /// `...ids`: the value is an array to spread.
+    pub rest: bool,
 }
 
 impl SliceResult {
+    /// The JSON contract shared by the CLI binary and the WASM build.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "server_js": self.server_js,
+            "client_js": self.client_js,
+            "rpc": self.rpc,
+        })
+    }
+
     /// Write both outputs to `<dir>/module.server.js` and `<dir>/module.client.js`.
     pub fn write_to_dir(&self, dir: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
@@ -90,37 +116,145 @@ fn build_throw_body(msg: String) -> BlockStmt {
     }
 }
 
-fn build_stub_body(item: &ItemInfo) -> BlockStmt {
-    let name = &item.names[0];
-    build_throw_body(if item.component {
-        format!("[blazefw] '{name}' reads server data while rendering, so it only runs on the server.")
-    } else {
-        format!("__blazefw_rpc: '{name}' is a server function. Initialize the BlazeFW runtime.")
+/// Builds:
+/// ```js
+/// {
+///   return __blazefw_rpc("/api/__blazefw/getUser", { id: id });
+/// }
+/// ```
+fn build_rpc_body(f: &RpcFunction) -> BlockStmt {
+    let ident = |name: &str| Ident::new(name.into(), DUMMY_SP, Default::default());
+    let arg = |expr: Expr| ExprOrSpread { spread: None, expr: Box::new(expr) };
+    let path = Expr::Lit(Lit::Str(Str {
+        span: DUMMY_SP,
+        value: format!("/api/__blazefw/{}", f.name).into(),
+        raw: None,
+    }));
+    let args = Expr::Object(ObjectLit {
+        span: DUMMY_SP,
+        props: f
+            .params
+            .iter()
+            .map(|p| {
+                PropOrSpread::Prop(Box::new(Prop::KeyValue(KeyValueProp {
+                    key: PropName::Ident(IdentName::new(p.name.as_str().into(), DUMMY_SP)),
+                    value: Box::new(Expr::Ident(ident(&p.name))),
+                })))
+            })
+            .collect(),
+    });
+    BlockStmt {
+        span: DUMMY_SP,
+        stmts: vec![Stmt::Return(ReturnStmt {
+            span: DUMMY_SP,
+            arg: Some(Box::new(Expr::Call(CallExpr {
+                span: DUMMY_SP,
+                callee: Callee::Expr(Box::new(Expr::Ident(ident("__blazefw_rpc")))),
+                args: vec![arg(path), arg(args)],
+                type_args: None,
+                ctxt: Default::default(),
+            }))),
+        })],
+        ctxt: Default::default(),
+    }
+}
+
+/// Hands the server runtime every endpoint function, including private ones a
+/// component in the same file calls. An unnamed default export has no local
+/// name to list; it is reachable as `default`.
+fn server_functions_export(rpc: &[RpcFunction]) -> String {
+    let names: Vec<&str> = rpc
+        .iter()
+        .map(|f| f.name.as_str())
+        .filter(|n| *n != "default")
+        .collect();
+    if names.is_empty() {
+        return String::new();
+    }
+    format!("export const __blazefw_functions = {{ {} }};\n", names.join(", "))
+}
+
+/// Wire names for a parameter list. Default values stay on the server: an
+/// omitted argument is left out of the JSON, so the real function fills it in.
+fn rpc_params<'a>(pats: impl Iterator<Item = &'a Pat>) -> Vec<RpcParam> {
+    fn ident_name(pat: &Pat) -> Option<String> {
+        match pat {
+            Pat::Ident(b) => Some(b.id.sym.to_string()),
+            Pat::Assign(a) => ident_name(&a.left),
+            Pat::Rest(r) => ident_name(&r.arg),
+            _ => None,
+        }
+    }
+    pats.enumerate()
+        .map(|(i, pat)| RpcParam {
+            name: ident_name(pat).unwrap_or_else(|| format!("arg{i}")),
+            rest: matches!(pat, Pat::Rest(_)),
+        })
+        .collect()
+}
+
+fn param_pat(p: &RpcParam) -> Pat {
+    let binding = Pat::Ident(BindingIdent {
+        id: Ident::new(p.name.as_str().into(), DUMMY_SP, Default::default()),
+        type_ann: None,
+    });
+    if !p.rest {
+        return binding;
+    }
+    Pat::Rest(RestPat {
+        span: DUMMY_SP,
+        dot3_token: DUMMY_SP,
+        arg: Box::new(binding),
+        type_ann: None,
     })
 }
 
-/// Swaps the body of the one function a server item declares for a stub.
-/// Default values are part of the server code, so the parameters go too.
+/// Swaps the body of the one function a server item declares for a stub, and
+/// records the endpoint it calls.
 struct Stubber<'a> {
     item: &'a ItemInfo,
+    rpc: Option<RpcFunction>,
+}
+
+impl Stubber<'_> {
+    fn stub(&mut self, params: Vec<RpcParam>) -> (Vec<Pat>, BlockStmt) {
+        let name = &self.item.names[0];
+        if self.item.component {
+            return (
+                vec![],
+                build_throw_body(format!(
+                    "[blazefw] '{name}' reads server data while rendering, so it only runs on the server."
+                )),
+            );
+        }
+        let f = RpcFunction { name: name.clone(), params };
+        let stub = (f.params.iter().map(param_pat).collect(), build_rpc_body(&f));
+        self.rpc = Some(f);
+        stub
+    }
 }
 
 impl VisitMut for Stubber<'_> {
     fn visit_mut_function(&mut self, f: &mut Function) {
-        f.params.clear();
+        let (params, body) = self.stub(rpc_params(f.params.iter().map(|p| &p.pat)));
+        f.params = params
+            .into_iter()
+            .map(|pat| Param { span: DUMMY_SP, decorators: vec![], pat })
+            .collect();
         f.is_async = !self.item.component;
         f.is_generator = false;
         f.return_type = None;
         f.type_params = None;
-        f.body = Some(build_stub_body(self.item));
+        f.body = Some(body);
     }
 
     fn visit_mut_arrow_expr(&mut self, a: &mut ArrowExpr) {
-        a.params.clear();
+        let (params, body) = self.stub(rpc_params(a.params.iter()));
+        a.params = params;
         a.is_async = !self.item.component;
         a.return_type = None;
         a.type_params = None;
-        a.body = Box::new(BlockStmtOrExpr::BlockStmt(build_stub_body(self.item)));
+        a.body = Box::new(BlockStmtOrExpr::BlockStmt(body));
     }
 
     // The declared type of `const f: Handler = ...` described the real function.
@@ -209,7 +343,7 @@ fn without_imports(item: ModuleItem, unused: &HashSet<String>) -> Option<ModuleI
 
 /// Client module: server functions become stubs, other server code goes, and so
 /// does everything that only server code was using.
-fn build_client_module(module: &Module, items: &[ItemInfo]) -> Module {
+fn build_client_module(module: &Module, items: &[ItemInfo]) -> (Module, Vec<RpcFunction>) {
     // Names only the removed code used. Private declarations among them are
     // server code in practice (`const STAFF_NOTE = "..."`), so they go as well,
     // which can free up more names.
@@ -246,6 +380,7 @@ fn build_client_module(module: &Module, items: &[ItemInfo]) -> Module {
 
     let mut removed_names: HashSet<String> = HashSet::new();
     let mut body = vec![];
+    let mut rpc = vec![];
     for (i, item) in module.body.iter().enumerate() {
         let info = &items[i];
         if !gone.contains(&i) {
@@ -255,14 +390,16 @@ fn build_client_module(module: &Module, items: &[ItemInfo]) -> Module {
         let called = info.kind == Some(DeclKind::BoundaryCrossing);
         if info.server && info.callable && (called || info.exported) {
             let mut stub = item.clone();
-            stub.visit_mut_with(&mut Stubber { item: info });
+            let mut stubber = Stubber { item: info, rpc: None };
+            stub.visit_mut_with(&mut stubber);
+            rpc.extend(stubber.rpc);
             body.push(stub);
         } else {
             removed_names.extend(info.names.iter().cloned());
         }
     }
 
-    Module {
+    let client = Module {
         body: body
             .into_iter()
             .filter(|item| !is_server_import(item))
@@ -270,7 +407,8 @@ fn build_client_module(module: &Module, items: &[ItemInfo]) -> Module {
             .filter_map(|item| without_imports(item, &unused))
             .collect(),
         ..module.clone()
-    }
+    };
+    (client, rpc)
 }
 
 fn is_server_import(item: &ModuleItem) -> bool {
@@ -370,15 +508,20 @@ impl Transformer {
             });
         }
 
-        let server_module = build_server_module(&module, &classifier.items);
-        let server_header = "// [blazefw:server] Auto-generated server bundle.\n";
-        let server_js = format!("{}{}", server_header, emit_module(&server_module, cm.clone()));
-
-        let client_module = build_client_module(&module, &classifier.items);
+        let (client_module, rpc) = build_client_module(&module, &classifier.items);
         let client_header = "// [blazefw:client] Auto-generated client bundle.\n";
         let client_js = format!("{}{}", client_header, emit_module(&client_module, cm.clone()));
 
-        Ok(SliceResult { server_js, client_js })
+        let server_module = build_server_module(&module, &classifier.items);
+        let server_header = "// [blazefw:server] Auto-generated server bundle.\n";
+        let server_js = format!(
+            "{}{}{}",
+            server_header,
+            emit_module(&server_module, cm),
+            server_functions_export(&rpc)
+        );
+
+        Ok(SliceResult { server_js, client_js, rpc })
     }
 }
 

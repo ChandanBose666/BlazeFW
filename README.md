@@ -91,21 +91,20 @@ export function UserCard({ userId }: { userId: string }) {
 
 The compiler produces two outputs automatically:
 
-**`.blazefw/UserDashboard.server.js`** — contains `getUser`, strips `UserCard`
+**The server half** contains `getUser` and strips `UserCard`.
 
-**`.blazefw/UserDashboard.client.js`** — contains `UserCard`, replaces `getUser` with an RPC stub. The target form of that stub is:
+**The browser half** contains `UserCard` and replaces `getUser` with a call to the server:
 
 ```ts
-// Target wire contract — emitted in Phase 1.5, never written by hand
-export async function getUser(id: string) {
+export async function getUser(id) {
   return __blazefw_rpc('/api/__blazefw/getUser', { id });
 }
 ```
 
-> **Honest status:** bundle slicing (classifier + transformer) is complete and
-> tested, and `@blazefw/server` answers `POST /api/__blazefw/:fnName` today.
-> The compiler currently emits a *placeholder* stub rather than the fetch call
-> above — stub emission and registry auto-generation are Phase 1.5 (see
+> **Honest status:** the compiler emits this call, and `vite dev` answers it by
+> running the server half. A production build does not yet produce a server:
+> the build prints a warning listing the functions that need one, and
+> registering them with `@blazefw/server` is still by hand (see
 > `packages/server/README.md`, "Compiler integration gaps").
 
 ### Classification System
@@ -883,7 +882,7 @@ pnpm dev
 **Run tests for individual packages:**
 
 ```bash
-cd packages/compiler  && cargo test   # Rust slicer + a11y scanner  (66 tests)
+cd packages/compiler  && cargo test   # Rust slicer + a11y scanner  (70 tests)
 cd packages/crdt      && cargo test   # CRDT WASM bridge            (12 tests)
 cd packages/web       && pnpm test    # Web renderer                (33 tests)
 cd packages/email     && pnpm test    # Email renderer              (52 tests)

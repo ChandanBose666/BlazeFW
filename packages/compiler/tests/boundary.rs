@@ -245,3 +245,55 @@ fn parse_errors_say_where() {
     let e = error("const a = 1;\nexport function ( { { {");
     assert!(e.contains("line 2"), "{e}");
 }
+
+// --- calls from the browser to the server --------------------------------
+
+#[test]
+fn a_stub_sends_its_arguments_by_name() {
+    let r = slice(
+        "export async function join(bookId: string, email = 'none@x') { return process.env.K + bookId + email; }",
+    );
+    assert!(
+        r.client_js.contains(r#"async function join(bookId, email)"#)
+            && r.client_js.contains(r#"return __blazefw_rpc("/api/__blazefw/join", {"#),
+        "{}",
+        r.client_js
+    );
+    assert_eq!(r.rpc.len(), 1);
+    assert_eq!(r.rpc[0].name, "join");
+    let names: Vec<_> = r.rpc[0].params.iter().map(|p| (p.name.as_str(), p.rest)).collect();
+    assert_eq!(names, [("bookId", false), ("email", false)]);
+}
+
+#[test]
+fn unnamed_and_rest_parameters_keep_their_place() {
+    let r = slice(
+        "export const f = async ({ a }: { a: string }, ...ids: string[]) => process.env.K + a + ids;",
+    );
+    let names: Vec<_> = r.rpc[0].params.iter().map(|p| (p.name.as_str(), p.rest)).collect();
+    assert_eq!(names, [("arg0", false), ("ids", true)]);
+    assert!(r.client_js.contains("async (arg0, ...ids)"), "{}", r.client_js);
+}
+
+#[test]
+fn only_functions_the_browser_may_call_are_listed() {
+    let r = slice(
+        r#"
+function sign(id: string) { return process.env.JWT + id; }
+export async function login(id: string) { return sign(id); }
+export const KEY = process.env.KEY;
+export function Mail() { return <p>{process.env.SITE}</p>; }
+"#,
+    );
+    let names: Vec<_> = r.rpc.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["login"]);
+}
+
+#[test]
+fn the_server_bundle_hands_over_private_endpoints_too() {
+    let r = slice(
+        "async function count() { return process.env.C; }\nexport function A() { return <button onClick={() => count()}>n</button>; }",
+    );
+    assert!(r.server_js.contains("__blazefw_functions = { count }"), "{}", r.server_js);
+    assert!(!r.client_js.contains("__blazefw_functions"));
+}

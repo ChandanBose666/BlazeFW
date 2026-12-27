@@ -8,7 +8,7 @@ use compiler::slicer::transformer::Transformer;
 /// Slicer, and writes a JSON object to stdout:
 ///
 /// ```json
-/// { "server_js": "...", "client_js": "..." }
+/// { "server_js": "...", "client_js": "...", "rpc": [{ "name": "getUser", "params": [{ "name": "id", "rest": false }] }] }
 /// ```
 ///
 /// On a parse error it writes the message to stderr and exits non-zero — the
@@ -28,11 +28,6 @@ fn main() -> ExitCode {
         }
     };
 
-    let json = serde_json::json!({
-        "server_js": result.server_js,
-        "client_js": result.client_js,
-    });
-
-    println!("{json}");
+    println!("{}", result.to_json());
     ExitCode::SUCCESS
 }

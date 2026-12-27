@@ -4,29 +4,42 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { after, test } from "node:test";
+import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { build } from "vite";
+import { build, createServer } from "vite";
 import { blazefw } from "../dist/index.js";
 import { SERVER_MODULES, isServerModule } from "../dist/server-modules.js";
 
 const dirs = [];
-after(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
+let server;
+let base;
+after(async () => {
+  await server?.close();
+  dirs.forEach((d) => rmSync(d, { recursive: true, force: true }));
+});
 
-/** Bundles `files` (entry: main.tsx) and returns the browser code as one string. */
-async function bundle(files) {
+function app(files) {
   const root = mkdtempSync(join(tmpdir(), "blazefw-plugin-"));
   dirs.push(root);
   for (const [name, text] of Object.entries(files)) {
     mkdirSync(dirname(join(root, name)), { recursive: true });
     writeFileSync(join(root, name), text);
   }
-  await build({
+  return {
     root,
     configFile: false,
     logLevel: "silent",
     esbuild: { jsx: "transform", jsxFactory: "h", tsconfigRaw: {} },
     plugins: [blazefw({ sync: false, inspector: false })],
+  };
+}
+
+/** Bundles `files` (entry: main.tsx) and returns the browser code as one string. */
+async function bundle(files) {
+  const config = app(files);
+  const { root } = config;
+  await build({
+    ...config,
     build: { minify: false, rollupOptions: { input: join(root, "main.tsx") } },
   });
   const assets = join(root, "dist", "assets");
@@ -35,6 +48,27 @@ async function bundle(files) {
 
 const MAIN = `import { App } from "./App.blazefw";\nconst h = (...a: unknown[]) => a;\nconsole.log(h, App);`;
 const COMPONENT = `declare const h: any;\nexport function App() { return <button onClick={() => getUser("1")}>Load</button>; }`;
+
+const RPC_APP = {
+  "Api.blazefw.tsx": `
+export async function join(book: string, copies = 1, ...tags: string[]) { return { key: process.env.TEST_KEY, book, copies, tags }; }
+export async function boom() { throw new Error("internal detail " + process.env.TEST_KEY); }
+async function hidden() { return process.env.TEST_KEY!.length; }
+export function A() { return <button onClick={() => hidden()}>n</button>; }`,
+};
+
+before(async () => {
+  process.env.TEST_KEY = "k1";
+  server = await createServer({
+    ...app(RPC_APP),
+    server: { port: 0, host: "127.0.0.1", ws: false },
+    optimizeDeps: { noDiscovery: true },
+  });
+  await server.listen();
+  base = `http://127.0.0.1:${server.httpServer.address().port}`;
+  // The browser asks for the file first; that is what makes its functions known.
+  await (await fetch(`${base}/Api.blazefw.tsx`)).text();
+});
 
 test("server code and what it uses stay out of the browser bundle", async () => {
   const js = await bundle({
@@ -92,4 +126,42 @@ test("the server module list matches the compiler's", () => {
   assert.deepEqual([...body.matchAll(/"([^"]+)"/g)].map((m) => m[1]), SERVER_MODULES);
   assert.ok(isServerModule("node:sqlite") && isServerModule("mysql2/promise"));
   assert.ok(!isServerModule("path-to-regexp"));
+});
+
+const post = (body, type = "application/json") => ({
+  method: "POST",
+  headers: { "content-type": type },
+  body,
+});
+
+test("dev: a stubbed function runs on the server with its arguments in order", async () => {
+  const call = async (name, args) =>
+    (await fetch(`${base}/api/__blazefw/${name}`, post(JSON.stringify(args)))).json();
+  assert.deepEqual(await call("join", { tags: ["x", "y"], book: "b1" }), {
+    key: "k1", book: "b1", copies: 1, tags: ["x", "y"],
+  });
+  assert.equal(await call("hidden", {}), 2);
+});
+
+test("dev: errors keep their details on the server, and bad requests are refused", async () => {
+  const hit = (name, init) => fetch(`${base}/api/__blazefw/${name}`, init);
+  const boom = await hit("boom", post("{}"));
+  assert.equal(boom.status, 500);
+  assert.ok(!(await boom.text()).includes("internal detail"));
+  assert.equal((await hit("join", { method: "GET" })).status, 405);
+  assert.equal((await hit("join", post("{}", "text/plain"))).status, 415);
+  assert.equal((await hit("join", post("[1]"))).status, 400);
+  assert.equal((await hit("join", post("{bad"))).status, 400);
+  assert.equal((await hit("toString", post("{}"))).status, 404);
+});
+
+test("two server functions with one name stop the build", async () => {
+  await assert.rejects(
+    bundle({
+      "main.tsx": `import { save } from "./A.blazefw";\nimport { save as b } from "./B.blazefw";\nconsole.log(save, b);`,
+      "A.blazefw.tsx": `export async function save() { return process.env.A; }`,
+      "B.blazefw.tsx": `export async function save() { return process.env.B; }`,
+    }),
+    /two server functions are called "save"/,
+  );
 });
