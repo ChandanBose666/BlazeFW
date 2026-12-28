@@ -76,7 +76,7 @@ describe("BlazeSyncServer", () => {
   beforeEach(async () => {
     port = randomPort();
     baseUrl = `ws://127.0.0.1:${port}`;
-    server = new BlazeSyncServer({ port });
+    server = new BlazeSyncServer({ port, public: true, onError: () => {} });
     await server.ready;
   });
 
