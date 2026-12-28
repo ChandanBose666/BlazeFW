@@ -1,6 +1,6 @@
 {
   "name": "@blazefw/server",
-  "version": "0.1.5",
+  "version": "0.2.0",
   "type": "module",
   "description": "BlazeFW HTTP server — answers compiler-generated RPC calls (Hono on Node)",
   "main": "./dist/index.js",
@@ -15,8 +15,15 @@
       "types": "./dist/dev.d.ts"
     }
   },
+  "files": [
+    "dist",
+    "src",
+    "!src/**/*.test.ts",
+    "!src/__tests__"
+  ],
   "scripts": {
     "build": "tsc",
+    "prepack": "tsc",
     "dev": "tsx watch src/index.ts",
     "start": "node dist/index.js",
     "test": "vitest run"

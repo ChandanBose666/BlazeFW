@@ -1,6 +1,6 @@
 {
   "name": "create-blazefw",
-  "version": "0.1.5",
+  "version": "0.2.0",
   "type": "module",
   "description": "Create a new BlazeFW application",
   "bin": {
@@ -13,6 +13,7 @@
   ],
   "scripts": {
     "build": "tsc",
+    "prepack": "tsc",
     "dev": "tsc --watch",
     "test": "tsc && node --test dist/scaffold.test.js"
   },

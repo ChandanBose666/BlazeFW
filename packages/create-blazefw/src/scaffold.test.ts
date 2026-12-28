@@ -98,6 +98,17 @@ describe('scaffold — package.json', () => {
     for (const name of imported) assert.ok({ ...pkg.dependencies, ...pkg.devDependencies }[name], `${name} is imported but not installed`);
   });
 
+  it('asks for versions that match the packages in this repository', () => {
+    const { pkg } = run(['sync', 'sidecar', 'inspector', 'snapshot', 'a11y']);
+    for (const [name, range] of Object.entries({ ...pkg.dependencies, ...pkg.devDependencies })) {
+      if (!name.startsWith('@blazefw/')) continue;
+      const manifest = new URL(`../../${name.replace('@blazefw/', '')}/package.json`, import.meta.url);
+      const { version } = JSON.parse(readFileSync(manifest, 'utf8')) as { version: string };
+      // Before 1.0, ^0.2.0 means 0.2.x only.
+      assert.equal(range.split('.').slice(0, 2).join('.'), `^${version.split('.').slice(0, 2).join('.')}`, name);
+    }
+  });
+
   it('does not offer renderers that have no template', () => {
     const cli = readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8');
     assert.doesNotMatch(cli, /native|email/i);

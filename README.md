@@ -947,10 +947,10 @@ pnpm dev
 
 ```bash
 cd packages/compiler  && cargo test   # Rust slicer + a11y scanner  (93 tests)
-cd packages/vite-plugin && pnpm test  # Vite plugin                 (43 tests)
+cd packages/vite-plugin && pnpm test  # Vite plugin                 (45 tests)
 cd packages/server    && pnpm test    # HTTP server                 (37 tests)
 cd packages/crdt      && cargo test   # CRDT WASM bridge            (12 tests)
-cd packages/web       && pnpm test    # Web renderer                (33 tests)
+cd packages/web       && pnpm test    # Web renderer                (37 tests)
 cd packages/email     && pnpm test    # Email renderer              (52 tests)
 cd packages/core      && pnpm test    # useSync hook + loader       (32 tests)
 cd packages/sync-server && pnpm test  # WebSocket sync server       (23 tests)
@@ -958,7 +958,7 @@ cd packages/sidecar   && pnpm test    # Sidecar Worker              (49 tests)
 cd packages/inspector && pnpm test    # BlazeFW Inspector           (59 tests)
 cd packages/snapshot  && pnpm test    # Snapshot Boundary           (39 tests)
 cd packages/a11y      && pnpm test    # Accessibility Layer         (124 tests)
-cd packages/create-blazefw && pnpm test  # Scaffolder                (15 tests)
+cd packages/create-blazefw && pnpm test  # Scaffolder                (17 tests)
 ```
 
 > **Windows note:** `cargo` is not on Git Bash's PATH by default. Either run Rust commands in Windows CMD, or add `export PATH="/c/Users/$USER/.cargo/bin:$PATH"` to your `~/.bashrc`.
