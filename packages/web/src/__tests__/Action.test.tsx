@@ -86,4 +86,9 @@ describe("Action — ARIA props", () => {
     const el = <Action>Click me</Action>;
     expect(el).toBeTruthy();
   });
+
+  it("leaves the browser's focus outline alone, as a button and as a link", () => {
+    const { container } = render(<><Action>Go</Action><Action href="/x">Go</Action></>);
+    for (const el of container.querySelectorAll<HTMLElement>("button, a")) expect(el.style.outline).toBe("");
+  });
 });

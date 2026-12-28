@@ -1,3 +1,4 @@
+import { useId } from "react";
 import type { ReactElement, CSSProperties, ChangeEvent, KeyboardEvent } from "react";
 import type { InputProps, InputVariant } from "@blazefw/primitives";
 import { resolveSpace, resolveColor, FONT_SIZE } from "./lib/tokens.js";
@@ -27,7 +28,6 @@ const BASE_INPUT_STYLE: CSSProperties = {
   fontSize:   "1rem",
   lineHeight: "1.5",
   color:      "inherit",
-  outline:    "none",
   paddingTop:    "8px",
   paddingBottom: "8px",
   paddingLeft:   "12px",
@@ -139,6 +139,8 @@ export function Input({
   "aria-describedby":       ariaDescribedby,
   "aria-labelledby":        ariaLabelledby,
 }: InputProps): ReactElement {
+  const id          = useId();
+  const helperId    = error !== undefined || hint !== undefined ? `${id}-helper` : undefined;
   const hasLeading  = leadingIcon !== undefined;
   const hasTrailing = trailingIcon !== undefined;
 
@@ -192,6 +194,7 @@ export function Input({
     : undefined;
 
   const sharedInputProps = {
+    id,
     style:         inputStyle,
     placeholder,
     value,
@@ -207,7 +210,7 @@ export function Input({
     "aria-errormessage":      ariaErrormessage,
     "aria-activedescendant":  ariaActivedescendant,
     // Relationship attributes must land on the focusable control, not the wrapper
-    "aria-describedby":       ariaDescribedby,
+    "aria-describedby":       [ariaDescribedby, helperId].filter(Boolean).join(" ") || undefined,
     "aria-labelledby":        ariaLabelledby,
     "data-testid":            testId,
     onChange:  handleChange,
@@ -219,7 +222,7 @@ export function Input({
       aria-hidden={ariaHidden}
     >
       {fieldLabel !== undefined ? (
-        <label style={LABEL_STYLE}>
+        <label htmlFor={id} style={LABEL_STYLE}>
           {fieldLabel}
           {required ? (
             <span aria-hidden="true" style={{ color: "var(--blazefw-danger)", marginLeft: "2px" }}>
@@ -246,9 +249,9 @@ export function Input({
       </div>
 
       {error !== undefined ? (
-        <span role="alert" style={ERROR_HELPER_STYLE}>{error}</span>
+        <span id={helperId} role="alert" style={ERROR_HELPER_STYLE}>{error}</span>
       ) : hint !== undefined ? (
-        <span style={HINT_HELPER_STYLE}>{hint}</span>
+        <span id={helperId} style={HINT_HELPER_STYLE}>{hint}</span>
       ) : null}
     </div>
   );
