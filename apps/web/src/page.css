@@ -1,0 +1,87 @@
+:root {
+  color-scheme: light dark;
+  --bg: #fbfaf8;
+  --card: #ffffff;
+  --text: #1c1b19;
+  --quiet: #5c5953;
+  --line: #dedad2;
+  --server: #1d4ed8;
+  --server-bg: #edf2ff;
+  --browser: #a63c06;
+  --browser-bg: #fff2e8;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #131312;
+    --card: #1b1b1a;
+    --text: #eeece7;
+    --quiet: #aca89f;
+    --line: #373632;
+    --server: #93b4ff;
+    --server-bg: #1a2338;
+    --browser: #ffac73;
+    --browser-bg: #322014;
+  }
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 1rem/1.55 system-ui, sans-serif; }
+main { max-width: 78rem; margin: 0 auto; padding: 2.5rem 1.25rem 3rem; }
+h1, h2, p, pre { margin: 0; }
+h1 { font-size: clamp(1.8rem, 5vw, 2.9rem); line-height: 1.1; letter-spacing: -0.025em; text-wrap: balance; }
+h2 { font-size: 1.1rem; line-height: 1.3; }
+code { font-family: var(--mono); font-size: 0.9em; }
+a { color: inherit; text-underline-offset: 0.2em; }
+:focus-visible { outline: 3px solid var(--server); outline-offset: 2px; }
+b.server { color: var(--server); }
+b.browser { color: var(--browser); }
+
+.name { font-weight: 650; color: var(--quiet); margin-bottom: 0.5rem; }
+.lead { max-width: 44rem; margin-top: 1rem; font-size: 1.1rem; }
+
+.split { display: grid; gap: 1rem; margin-top: 2rem; }
+.panel { display: flex; flex-direction: column; min-width: 0; background: var(--card); border: 1px solid var(--line); border-top: 4px solid var(--quiet); border-radius: 8px; }
+.panel.server { border-top-color: var(--server); }
+.panel.browser { border-top-color: var(--browser); }
+.panel h2 { padding: 0.8rem 1rem 0; }
+.panel.server h2 { color: var(--server); }
+.panel.browser h2 { color: var(--browser); }
+.panel > p { padding: 0.15rem 1rem 0.7rem; color: var(--quiet); font-size: 0.92rem; }
+.panel pre { flex: 1; overflow-x: auto; padding: 0.8rem 1rem; border-top: 1px solid var(--line); font: 0.8rem/1.55 var(--mono); tab-size: 2; }
+.panel pre code { font-size: 1em; }
+.panel.file pre { padding: 0; }
+.panel.browser pre { padding: 0.45rem 0; }
+
+/* One top-level statement of the file, in the colour of the half that holds it. */
+.part { display: block; width: max-content; min-width: 100%; padding: 0.35rem 1rem; border-left: 4px solid transparent; }
+/* `both` halves hold it, or it needs no label. */
+.part + .part { border-top: 1px solid var(--card); }
+.part.server { border-left-color: var(--server); background: var(--server-bg); }
+.part.browser { border-left-color: var(--browser); background: var(--browser-bg); }
+.tag { display: block; user-select: none; -webkit-user-select: none; font: 600 0.72rem/1.4 system-ui, sans-serif; color: var(--quiet); }
+.part.server .tag { color: var(--server); }
+.part.browser .tag { color: var(--browser); }
+
+.proof { max-width: 44rem; margin-top: 0.8rem; color: var(--quiet); font-size: 0.92rem; }
+
+.run { margin-top: 2.25rem; padding: 1.25rem; background: var(--card); border: 1px solid var(--line); border-radius: 8px; }
+.run p { margin: 0.25rem 0 1rem; }
+form { display: flex; flex-wrap: wrap; gap: 0.6rem; align-items: center; }
+label { font-weight: 600; }
+input, button { font: inherit; min-height: 2.75rem; border-radius: 6px; }
+input { flex: 0 1 16rem; min-width: 0; padding: 0 0.75rem; background: var(--bg); color: inherit; border: 1px solid var(--quiet); }
+button { padding: 0 1.1rem; font-weight: 600; background: var(--text); color: var(--bg); border: 0; cursor: pointer; }
+button:hover { opacity: 0.88; }
+output { flex-basis: 100%; min-height: 3.1em; font: 0.9rem/1.55 var(--mono); overflow-wrap: anywhere; }
+
+.notes { display: grid; gap: 2rem; margin-top: 2.25rem; }
+.notes ol, .notes ul { margin: 0.6rem 0; padding-left: 1.3rem; }
+.notes li { margin-top: 0.45rem; }
+footer { margin-top: 2.5rem; padding-top: 1rem; border-top: 1px solid var(--line); color: var(--quiet); }
+
+@media (min-width: 60rem) {
+  .split { grid-template-columns: 1fr 1fr; grid-template-rows: auto 1fr; }
+  .panel.file { grid-row: span 2; }
+  .notes { grid-template-columns: 1fr 1fr; }
+}

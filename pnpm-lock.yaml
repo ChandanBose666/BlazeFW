@@ -20,13 +20,31 @@ importers:
 
   apps/web:
     dependencies:
-      '@blazefw/compiler':
-        specifier: workspace:*
-        version: link:../../packages/compiler
-      '@blazefw/vite-plugin':
-        specifier: workspace:*
-        version: link:../../packages/vite-plugin
+      '@blazefw/server':
+        specifier: npm:@blazefw/server@0.2.0
+        version: 0.2.0
+      react:
+        specifier: ^18.3.1
+        version: 18.3.1
+      react-dom:
+        specifier: ^18.3.1
+        version: 18.3.1(react@18.3.1)
     devDependencies:
+      '@blazefw/compiler':
+        specifier: npm:@blazefw/compiler@0.2.0
+        version: 0.2.0
+      '@blazefw/vite-plugin':
+        specifier: npm:@blazefw/vite-plugin@0.2.0
+        version: 0.2.0
+      '@types/node':
+        specifier: ^22.0.0
+        version: 22.19.15
+      '@types/react':
+        specifier: ^18
+        version: 18.3.28
+      '@types/react-dom':
+        specifier: ^18
+        version: 18.3.7(@types/react@18.3.28)
       typescript:
         specifier: ^5.4.0
         version: 5.9.3
@@ -565,6 +583,15 @@ packages:
 
   '@bcoe/v8-coverage@0.2.3':
     resolution: {integrity: sha512-0hYQ8SB4Db5zvZB4axdMHGwEaQjkZzFjQiN9LVYvIFB2nSUHW9tYpxWriPrWDASIxiaXax83REcLxuSdnGPZtw==}
+
+  '@blazefw/compiler@0.2.0':
+    resolution: {integrity: sha512-WghRl7bZL09VmY4m7uUhg5CZIBEYiSNXNxKhHkAbS+wlf7wClFJQikCMtj+GHXmABL8ltwY3YNWElLxKA1hitg==}
+
+  '@blazefw/server@0.2.0':
+    resolution: {integrity: sha512-6laUmB3tPgESYfLaYOciwtwIYoTVQc+qCjag2wxEOu94bq0I42YjaJgSUL4xOT6nsPpcCI2zYUhdfnM7HSoZZA==}
+
+  '@blazefw/vite-plugin@0.2.0':
+    resolution: {integrity: sha512-zEDdnKGT3r9CJEzX6Xvryx763lCswA6cmLMTgCxzpcX/BpB38cdL5FtWBTRi0JtG/JC+ehusy2n2HOYdESS1dw==}
 
   '@clack/core@0.4.1':
     resolution: {integrity: sha512-Pxhij4UXg8KSr7rPek6Zowm+5M22rbd2g1nfojHJkxp5YkFqiZ2+YLEM/XGVIzvGOcM0nqjIFxrpDwWRZYWYjA==}
@@ -3958,6 +3985,18 @@ snapshots:
       '@babel/helper-validator-identifier': 7.28.5
 
   '@bcoe/v8-coverage@0.2.3': {}
+
+  '@blazefw/compiler@0.2.0': {}
+
+  '@blazefw/server@0.2.0':
+    dependencies:
+      '@hono/node-server': 2.0.4(hono@4.12.25)
+      hono: 4.12.25
+
+  '@blazefw/vite-plugin@0.2.0':
+    dependencies:
+      '@blazefw/compiler': 0.2.0
+      '@blazefw/server': 0.2.0
 
   '@clack/core@0.4.1':
     dependencies:

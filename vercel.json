@@ -40,10 +40,5 @@
       "source": "/((?!api/).*)",
       "destination": "/index.html"
     }
-  ],
-  "functions": {
-    "api/rpc.ts": {
-      "includeFiles": "packages/server/package.json"
-    }
-  }
+  ]
 }
