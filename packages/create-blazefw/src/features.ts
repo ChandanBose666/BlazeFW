@@ -28,9 +28,9 @@ function syncTemplate(): FeatureTemplate {
   return {
     deps: {
       dependencies: {
-        '@blazefw/core': '^0.2.0',
+        '@blazefw/core': '^0.2.1',
         '@blazefw/crdt': '^0.1.0',
-        '@blazefw/sync-server': '^0.1.0',
+        '@blazefw/sync-server': '^0.2.0',
       },
     },
     note: 'Start the sync server in a separate terminal:\n  node src/sync-server.js',
@@ -38,13 +38,25 @@ function syncTemplate(): FeatureTemplate {
       {
         // Plain JS, so `node src/sync-server.js` runs on every supported Node.
         path: 'src/sync-server.js',
-        content: `import { createSyncServer } from '@blazefw/sync-server';
+        content: `import { createSyncServer, Refused } from '@blazefw/sync-server';
 
-const server = await createSyncServer({ port: 4000 });
+const server = createSyncServer({
+  port: 4000,
+  // Only this computer can connect. Set HOST=0.0.0.0 on a real server.
+  host: process.env.HOST ?? 'localhost',
+
+  // Runs before anyone gets a document. This app has no login, so everyone may
+  // change its one document, and there are no others. With a login, find the user
+  // with request.headers.get('cookie') and return 'write', 'read' or throw.
+  before({ collection, id }) {
+    if (collection === 'demo' && id === 'welcome-doc') return 'write';
+    throw new Refused(403, 'Not allowed by before() in src/sync-server.js');
+  },
+});
 await server.ready;
 
 console.log('[sync-server] Listening on ws://localhost:4000/sync');
-console.log('[sync-server] Connect with: useSync("collection", "doc-id")');
+console.log('[sync-server] before() in this file decides who may use which document.');
 
 // Graceful shutdown
 process.on('SIGTERM', () => server.close());
