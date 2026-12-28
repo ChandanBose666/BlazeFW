@@ -124,11 +124,11 @@ pub(crate) struct ItemInfo {
     /// Top-level names this item uses at runtime (types excluded).
     pub refs: HashSet<String>,
     /// Top-level names whose value this item sets or fills.
-    writes: HashSet<String>,
+    pub writes: HashSet<String>,
     span: Span,
-    is_import: bool,
+    pub is_import: bool,
     /// Uses hooks or produces JSX, so it belongs to the rendered page.
-    ui: bool,
+    pub ui: bool,
     hook: bool,
     /// A function that returns UI. Its result cannot travel over an RPC call.
     pub component: bool,
@@ -814,7 +814,7 @@ impl Classifier {
 }
 
 /// `export { a }` / `export default a`: forwards a name, uses nothing itself.
-fn is_reexport(item: &ModuleItem) -> bool {
+pub(crate) fn is_reexport(item: &ModuleItem) -> bool {
     match item {
         ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(_) | ModuleDecl::ExportAll(_)) => true,
         ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultExpr(e)) => {

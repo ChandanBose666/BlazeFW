@@ -492,3 +492,24 @@ test("a path that only another plugin can resolve is followed", async () => {
 test("a query on the import doesn't switch the split off", async () => {
   assertClean(await site({ "main.tsx": MAIN.replace("./App.blazefw", "./App.blazefw.tsx?v=2"), "App.blazefw.tsx": IN_FILE }));
 });
+
+test("a component's browser-only package can't stop the server", async () => {
+  const config = app({
+    ...FAKE_SERVER,
+    ...SERVED,
+    "main.tsx": MAIN + `\nimport "./Map.blazefw";`,
+    "Map.blazefw.tsx": `import { map } from "maps";
+const half = window.innerWidth / 2;
+const label = "w" + half;
+export async function places() { return process.env.X ?? "none"; }
+declare const h: any;
+export function Map() { return <p onClick={() => places()}>{map}{label}</p>; }`,
+    "node_modules/maps/package.json": `{"name":"maps","type":"module","main":"i.js"}`,
+    "node_modules/maps/i.js": `export const map = window.document.title;`,
+  });
+  await build(config);
+  await build({ ...config, plugins: [blazefw({ sync: false })], build: { ssr: true } });
+  await import(pathToFileURL(join(config.root, "dist-server", "server.mjs")).href);
+  const [, places] = globalThis.__started.calls.find(([n]) => n === "places");
+  assert.equal(await places(), "none");
+});

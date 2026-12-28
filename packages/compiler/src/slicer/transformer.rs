@@ -6,7 +6,7 @@ use swc_core::ecma::codegen::{Config, Emitter, text_writer::JsWriter};
 use swc_core::ecma::parser::{lexer::Lexer, Parser, StringInput, Syntax, TsSyntax};
 use swc_core::ecma::visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 use super::classifier::{
-    export_name, unwrap_expr, Classifier, DeclKind, ItemInfo, ServerImport, ServerImports,
+    export_name, is_reexport, unwrap_expr, Classifier, DeclKind, ItemInfo, ServerImport, ServerImports,
 };
 use crate::accessibility_scanner::{AccessibilityScanner, AccessibilityViolation};
 use crate::secret_scanner::{literal_specifier, str_value};
@@ -40,6 +40,8 @@ pub struct SliceResult {
     /// JavaScript for the client bundle — no server secrets,
     /// BoundaryCrossing functions replaced with RPC stubs.
     pub client_js: String,
+    /// The part of `server_js` that a server answering calls needs: no components.
+    pub functions_js: String,
     /// Functions the client bundle calls over the network, in source order.
     pub rpc: Vec<RpcFunction>,
     /// Accessibility problems found in the file's JSX.
@@ -67,6 +69,7 @@ impl SliceResult {
         serde_json::json!({
             "server_js": self.server_js,
             "client_js": self.client_js,
+            "functions_js": self.functions_js,
             "rpc": self.rpc,
             "violations": self.violations,
         })
@@ -407,23 +410,124 @@ fn without_server_reexports(item: ModuleItem, known: &ServerImports) -> Option<M
     }
 }
 
-/// Server module: everything except code that touches browser globals.
-fn build_server_module(module: &Module, items: &[ItemInfo]) -> Module {
-    let removed_names: HashSet<String> = items
-        .iter()
-        .filter(|i| i.client)
-        .flat_map(|i| i.names.iter().cloned())
+/// Items the server can't run: browser code, and values worked out from it
+/// while the file loads (`const half = window.innerWidth / 2`). A function that
+/// mentions one is fine until someone calls it.
+fn browser_items(module: &Module, items: &[ItemInfo]) -> HashSet<usize> {
+    let mut out: HashSet<usize> = (0..items.len()).filter(|&i| items[i].client).collect();
+    loop {
+        let names: HashSet<&str> =
+            out.iter().flat_map(|&i| items[i].names.iter().map(String::as_str)).collect();
+        let more: Vec<usize> = (0..items.len())
+            .filter(|i| {
+                let item = &items[*i];
+                !out.contains(i)
+                    && !item.server
+                    && !item.callable
+                    // `export { a, half }` only passes names on; `without_exports` sees to it.
+                    && !is_reexport(&module.body[*i])
+                    && item.refs.iter().any(|r| names.contains(r.as_str()))
+            })
+            .collect();
+        if more.is_empty() {
+            return out;
+        }
+        out.extend(more);
+    }
+}
+
+fn keep_items(module: &Module, items: &[ItemInfo], keep: impl Fn(usize) -> bool) -> Module {
+    let removed_names: HashSet<String> = (0..items.len())
+        .filter(|&i| !keep(i))
+        .flat_map(|i| items[i].names.iter().cloned())
         .collect();
     Module {
         body: module
             .body
             .iter()
-            .zip(items)
-            .filter(|(_, info)| !info.client)
-            .filter_map(|(item, _)| without_exports(item.clone(), &removed_names))
+            .enumerate()
+            .filter(|(i, _)| keep(*i))
+            .filter_map(|(_, item)| without_exports(item.clone(), &removed_names))
             .collect(),
         ..module.clone()
     }
+}
+
+/// Server module: everything except code that touches browser globals.
+fn build_server_module(module: &Module, items: &[ItemInfo]) -> Module {
+    let browser = browser_items(module, items);
+    keep_items(module, items, |i| !browser.contains(&i))
+}
+
+/// What a server that only answers calls has to load: the server functions, the
+/// other exports that aren't UI, and what those use. Leaving the components out
+/// matters, because their imports run too: a map library that wants `window`
+/// would stop the whole server while it starts.
+fn build_functions_module(module: &Module, items: &[ItemInfo]) -> Module {
+    let browser = browser_items(module, items);
+    let mut keep: HashSet<usize> = (0..items.len())
+        .filter(|i| {
+            let item = &items[*i];
+            !browser.contains(i) && (item.server || item.is_import || (item.exported && !item.ui))
+        })
+        .collect();
+    let used = loop {
+        let used: HashSet<String> =
+            keep.iter().flat_map(|&i| items[i].refs.iter().cloned()).collect();
+        let more: Vec<usize> = (0..items.len())
+            .filter(|i| {
+                let item = &items[*i];
+                let sets_up = item.names.is_empty()
+                    && item.writes.iter().any(|n| used.contains(n));
+                !keep.contains(i)
+                    && !browser.contains(i)
+                    && (sets_up || item.names.iter().any(|n| used.contains(n)))
+            })
+            .collect();
+        if more.is_empty() {
+            break used;
+        }
+        keep.extend(more);
+    };
+    // `export { a }`, `export default a` and types name things without using them.
+    let forwards = |i: usize| items[i].names.is_empty() && items[i].writes.is_empty() && {
+        matches!(module.body[i], ModuleItem::ModuleDecl(_))
+    };
+    let mut out = keep_items(module, items, |i| keep.contains(&i) || forwards(i));
+    let imported_only_for_ui: HashSet<String> = module
+        .body
+        .iter()
+        .filter_map(|item| match item {
+            ModuleItem::ModuleDecl(ModuleDecl::Import(i)) => Some(&i.specifiers),
+            _ => None,
+        })
+        .flatten()
+        .map(|s| match s {
+            ImportSpecifier::Named(n) => n.local.sym.to_string(),
+            ImportSpecifier::Default(d) => d.local.sym.to_string(),
+            ImportSpecifier::Namespace(n) => n.local.sym.to_string(),
+        })
+        .filter(|name| !used.contains(name))
+        .collect();
+    let exported: HashSet<String> = out
+        .body
+        .iter()
+        .filter_map(|item| match item {
+            ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(e)) if e.src.is_none() => Some(e),
+            _ => None,
+        })
+        .flat_map(|e| &e.specifiers)
+        .filter_map(|s| match s {
+            ExportSpecifier::Named(n) => Some(export_name(&n.orig)),
+            _ => None,
+        })
+        .collect();
+    let unused = imported_only_for_ui.difference(&exported).cloned().collect();
+    out.body = std::mem::take(&mut out.body)
+        .into_iter()
+        .filter_map(|item| without_imports(item, &unused))
+        .collect();
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -492,16 +596,17 @@ impl Transformer {
         let client_header = "// [blazefw:client] Auto-generated client bundle.\n";
         let client_js = format!("{}{}", client_header, emit_module(&client_module, cm.clone()));
 
-        let server_module = build_server_module(&module, &classifier.items);
-        let server_header = "// [blazefw:server] Auto-generated server bundle.\n";
-        let server_js = format!(
-            "{}{}{}",
-            server_header,
-            emit_module(&server_module, cm),
-            server_functions_export(&rpc)
-        );
+        let server_half = |module: &Module| {
+            format!(
+                "// [blazefw:server] Auto-generated server bundle.\n{}{}",
+                emit_module(module, cm.clone()),
+                server_functions_export(&rpc)
+            )
+        };
+        let server_js = server_half(&build_server_module(&module, &classifier.items));
+        let functions_js = server_half(&build_functions_module(&module, &classifier.items));
 
-        Ok(SliceResult { server_js, client_js, rpc, violations: a11y.violations })
+        Ok(SliceResult { server_js, client_js, functions_js, rpc, violations: a11y.violations })
     }
 }
 

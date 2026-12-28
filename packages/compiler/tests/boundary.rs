@@ -411,6 +411,44 @@ fn server_exports_pass_through_index_files() {
     assert_eq!(analyze("export * from 'some-pkg';", &hints).unwrap().server_exports, ["*"]);
 }
 
+// --- what a server that answers calls loads --------------------------------
+
+#[test]
+fn components_and_their_imports_stay_off_the_calls_server() {
+    let r = slice(
+        r#"
+import maps from 'maps-that-need-window';
+import { fmt, unused } from './fmt';
+import dayjs from 'dayjs';
+import utc from 'dayjs/plugin/utc';
+import 'dotenv/config';
+import { db } from 'pg';
+dayjs.extend(utc);
+const LIMIT = 5;
+export const PAGE = 20;
+const Mail = () => <p>hello</p>;
+export async function getUser(id: string) { return fmt(db.q(id, LIMIT, dayjs(), <Mail />)); }
+export function Chart() { return <p onClick={() => getUser('1')}>{maps.x}{unused}</p>; }
+"#,
+    );
+    for kept in ["LIMIT = 5", "PAGE = 20", "dayjs.extend(utc)", "'dotenv/config'", "{ fmt }", "hello", "{ getUser }"] {
+        assert!(r.functions_js.contains(kept), "{kept} is missing:\n{}", r.functions_js);
+    }
+    assert_hidden(&r.functions_js, &["maps-that", "Chart", "unused"]);
+    assert!(r.server_js.contains("Chart"), "an app that renders on the server still gets it");
+}
+
+#[test]
+fn values_worked_out_from_browser_code_stay_off_the_server() {
+    let r = slice(
+        "const width = window.innerWidth;\nexport const half = width / 2;\nconsole.log(half);\nconst api = 'x';\nexport { api, width as w };\nexport async function f() { return process.env.X; }",
+    );
+    for js in [&r.server_js, &r.functions_js] {
+        assert_hidden(js, &["width", "half"]);
+        assert!(js.contains("api"), "{js}");
+    }
+}
+
 // --- ways around the split that once worked --------------------------------
 
 const BUTTON: &str = "export function App() { return <button onClick={() => getUser('1')}>Load</button>; }";

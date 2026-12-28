@@ -17,7 +17,7 @@ pub fn __blazefw_compiler_init() {
 /// WASM entry point — mirrors the CLI binary's stdin/stdout contract.
 ///
 /// Accepts a JavaScript/TypeScript (`.blazefw.tsx`) source string and returns
-/// a JSON object: `{ "server_js": "...", "client_js": "...", "rpc": [...] }`.
+/// a JSON object: `{ "server_js": "...", "client_js": "...", "functions_js": "...", "rpc": [...] }`.
 ///
 /// On a parse error it throws a `string` describing the failure (the Vite
 /// plugin reports it as a build error) — it does not panic.

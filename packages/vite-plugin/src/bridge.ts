@@ -11,6 +11,8 @@ const require = createRequire(import.meta.url);
 export interface SliceResult {
   server_js: string;
   client_js: string;
+  /** The server half without the components, for a server that only answers calls. */
+  functions_js: string;
   /** Functions the client bundle calls over the network. */
   rpc: RpcFunction[];
   /** Accessibility problems found in the file's JSX. */

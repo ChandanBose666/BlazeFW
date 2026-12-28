@@ -149,6 +149,9 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
   let isBuild = false;
   let isSSRBuild = false;
   let isServerBuild = false;
+  // The app renders components on a server of its own (or in a test), so the
+  // server half has to include them.
+  let rendersOnServer = false;
   let config: ResolvedConfig;
   let graph: ServerGraph;
 
@@ -184,7 +187,7 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
       }
     }
     const { sliced } = entry;
-    if (isSSR) return constants.show(sliced.server_js);
+    if (isSSR) return constants.show(rendersOnServer ? sliced.server_js : sliced.functions_js);
     const js = constants.show(sliced.client_js);
     return sliced.rpc.length > 0
       ? `import { __blazefw_rpc } from "${RUNTIME_ID}";\n${js}`
@@ -313,6 +316,8 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
       config = resolved;
       isBuild = config.command === "build";
       isSSRBuild = Boolean(config.build.ssr);
+      rendersOnServer =
+        config.appType === "custom" || (isSSRBuild && !isServerBuild) || Boolean(process.env.VITEST);
       const resolve = config.createResolver();
       constants = definedConstants(config.define);
       graph = new ServerGraph(

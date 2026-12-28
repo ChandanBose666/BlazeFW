@@ -8,7 +8,7 @@ use compiler::slicer::{analyze, Transformer};
 /// Slicer, and writes a JSON object to stdout:
 ///
 /// ```json
-/// { "server_js": "...", "client_js": "...", "rpc": [{ "name": "getUser", "params": [{ "name": "id", "rest": false }] }] }
+/// { "server_js": "...", "client_js": "...", "functions_js": "...", "rpc": [{ "name": "getUser", "params": [{ "name": "id", "rest": false }] }] }
 /// ```
 ///
 /// Options:
