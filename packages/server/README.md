@@ -73,8 +73,6 @@ export async function getUser(id) {
 - Arguments are checked against the types the function was written with, as far
   as the compiler can read them (400 otherwise). See `src/rpc/args.ts`.
 - `blazefw.server.ts` decides who may call (see "Who may call").
-- The demo in `apps/web/src/main.ts` still calls the route by hand and has no
-  `.blazefw.tsx` file.
 
 ## Running a built app
 
@@ -114,8 +112,5 @@ both use it.
 ## Running in dev
 
 - Server only: `pnpm --filter @blazefw/server dev` (tsx watch, port 3000).
-- Server + web app together via Turborepo:
-  `pnpm turbo run dev --filter=@blazefw/server --filter=@blazefw/demo`
-  (root `pnpm dev` also works — it starts every package's watcher).
-- The web app's Vite dev server proxies `/api/__blazefw` and
-  `/api/__ultimate` to `localhost:3000` (see `apps/web/vite.config.ts`).
+- The demo app (`apps/web`) doesn't use this server in dev. `vite dev` answers its
+  calls.

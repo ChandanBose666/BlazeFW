@@ -13,24 +13,20 @@ How to publish the `@blazefw/*` packages (and `create-blazefw`) to npm.
 
 ---
 
-## What ships in 0.2.0
+## What ships next
 
 | Package | npm now | this release | why it changed |
 |---|---|---|---|
-| `@blazefw/compiler` | 0.1.5 | **0.2.0** | server code no longer reaches the browser half; argument checks; real server calls |
-| `@blazefw/server` | *(never published)* | **0.2.0** | answers the calls; `defineServer` decides who may call |
-| `@blazefw/vite-plugin` | 0.1.5 | **0.2.0** | follows imports, source maps and workers; `vite build --ssr`; needs the two above |
-| `@blazefw/core` | 0.1.5 | **0.2.0** | `useSync` keeps local writes and reconnects |
-| `@blazefw/web` | 0.1.5 | **0.1.6** | keyboard focus shows; labels and hints belong to their field |
-| `create-blazefw` | 0.1.5 | **0.2.0** | sync works, readable text, web renderer only, asks for `^0.2.0` |
+| `create-blazefw` | 0.2.0 | **0.2.1** | the starter has a server function, builds its server and has a `start` script; its README matches what it does |
 
-The other nine packages have no changes and stay at 0.1.5. Don't publish
-`@blazefw/crdt` along with these: it has no `prepack`, so a checkout without a
-WASM build would publish its stub.
+Nothing else changed since 0.2.0 (28 December 2026), and the new starter works with
+the 0.2.0 packages.
 
-0.2.0 and not 0.1.6, because builds that used to pass can now stop with an error.
-Before 1.0, `^0.1.0` doesn't pick up 0.2.0, so existing projects have to raise
-the version themselves. That is why step 7 marks the old versions.
+Don't publish `@blazefw/crdt` from a checkout without a WASM build: it has no
+`prepack`, so that would publish its stub.
+
+Before 1.0, `^0.1.0` doesn't pick up 0.2.0. When a change can break a build that used
+to pass, raise the minor version, and raise the ranges in `create-blazefw`'s templates.
 
 ---
 
@@ -53,7 +49,7 @@ node scripts/scaffold-e2e.mjs
 pnpm -r publish --dry-run
 ```
 
-It should name exactly the six packages above. Versions that npm already has are
+It should name exactly the packages above. Versions that npm already has are
 skipped.
 
 ### 3. Publish as `next`
@@ -62,12 +58,11 @@ skipped.
 pnpm -r publish --tag next
 ```
 
-`next` keeps `latest` on 0.1.5 until step 5, so nobody gets 0.2.0 without asking
-for it. `@blazefw/server` is new on npm, and npm makes a first version `latest`
-whatever the tag.
+`next` leaves `latest` alone until step 5, so nobody gets the new version without
+asking for it. A package that is new on npm is the exception: npm makes its first
+version `latest` whatever the tag.
 
-- Dependencies go first: `@blazefw/compiler` and `@blazefw/server`, then
-  `@blazefw/vite-plugin`. pnpm turns their `workspace:*` into `0.2.0`.
+- Dependencies go first. pnpm turns their `workspace:*` into the version it publishes.
 - If your npm account asks for a one-time code, add `--otp=<code>`.
 - If it stops halfway, fix the cause and run it again. It skips what is already up.
 
@@ -85,32 +80,31 @@ pnpm dev
 
 - Open the page in two tabs and press Ping in one. Both show the time.
 - Stop the sync server, press Ping, start it again. The other tab catches up.
+- Press "Ask the server". It says how long the server has been up.
 - Nothing red in the browser console.
+- Stop `pnpm dev`, run `pnpm start` and open port 3000. The same things work.
 
 ### 5. Make it the default
 
+Once for each package in the table:
+
 ```bash
-for p in @blazefw/compiler @blazefw/server @blazefw/vite-plugin @blazefw/core create-blazefw; do
-  npm dist-tag add "$p@0.2.0" latest
-done
-npm dist-tag add @blazefw/web@0.1.6 latest
+npm dist-tag add create-blazefw@0.2.1 latest
 ```
 
 ### 6. Tag
 
 ```bash
-git tag -a v0.2.0 -m "Release v0.2.0"
-git push origin v0.2.0
+git tag -a create-blazefw-v0.2.1 -m "Release create-blazefw 0.2.1"
+git push origin create-blazefw-v0.2.1
 ```
 
-### 7. Warn people on the old versions
+### 7. Move the demo to it
 
-They can publish server code to browsers, so say so where people install them:
-
-```bash
-npm deprecate "@blazefw/vite-plugin@<0.2.0" "Can put server code and secrets in the browser bundle. Upgrade to 0.2.0."
-npm deprecate "@blazefw/compiler@<0.2.0" "Can put server code and secrets in the browser bundle. Upgrade to 0.2.0."
-```
+`apps/web` uses the released `@blazefw/compiler`, `@blazefw/server` and
+`@blazefw/vite-plugin`. When one of them has a new version, raise it in
+`apps/web/package.json`, run `pnpm install` and `pnpm --filter @blazefw/demo test`,
+and open a pull request. Merging deploys the demo.
 
 ---
 

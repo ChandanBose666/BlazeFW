@@ -103,6 +103,7 @@ node_modules/
 
 # Build output
 dist/
+dist-server/
 .blazefw/
 
 # Environment

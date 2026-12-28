@@ -20,11 +20,13 @@ export function packageJson(opts: BaseTemplateOptions): string {
       type: 'module',
       scripts: {
         dev: 'vite',
-        build: 'tsc && vite build',
-        preview: 'vite preview',
+        // The site goes to dist/, the server that answers its calls to dist-server/.
+        build: 'tsc && vite build && vite build --ssr',
+        start: 'node dist-server/server.js',
       },
       dependencies: {
         '@blazefw/primitives': '^0.1.0',
+        '@blazefw/server': '^0.2.0',
         '@blazefw/web': '^0.1.6',
         react: '^18.3.1',
         'react-dom': '^18.3.1',
@@ -242,16 +244,30 @@ ${features.map((f) => {
     ? `import { useSync } from '@blazefw/core';\n`
     : '';
 
+  const syncServer = features.includes('sync')
+    ? `
+// In dev, vite.config.ts passes /sync on. A built app needs the sync server's address.
+const serverUrl = import.meta.env.DEV ? undefined : 'ws://localhost:4000/sync';
+`
+    : '';
+
   const syncHook = features.includes('sync')
-    ? `\n  const [doc, ping] = useSync('demo', 'welcome-doc');\n  const synced = doc.ping !== undefined;\n`
+    ? `\n  const [doc, ping] = useSync('demo', 'welcome-doc', { serverUrl });\n  const synced = doc.ping !== undefined;\n`
     : '';
 
   return `import { useState } from 'react';
 ${syncImport}import { Stack, Text, Action } from '@blazefw/web';
+${syncServer}
+// Uses process, which only a server has. So this stays on the server, and the
+// button below gets a call to it instead. Anyone who can open the page can call it.
+export async function serverUptime() {
+  return Math.round(process.uptime());
+}
 
 export function App() {
   const [count, setCount] = useState(0);
-  const [step, setStep] = useState(1);${syncHook}
+  const [step, setStep] = useState(1);
+  const [uptime, setUptime] = useState<number>();${syncHook}
   return (
     <Stack direction="column" gap={6} padding={8} background="background">
 
@@ -259,7 +275,7 @@ export function App() {
       <Stack direction="column" gap={2}>
         <Text variant="display" color="primary">${projectName}</Text>
         <Text variant="body" color="muted-fg">
-          Powered by BlazeFW — write once, render everywhere.
+          Powered by BlazeFW. This page and its server function are in one file.
         </Text>
       </Stack>
 
@@ -286,14 +302,28 @@ export function App() {
           ))}
         </Stack>
       </Stack>
+
+      {/* ── Server function ──────────────────────────────────────────── */}
+      <Stack direction="row" gap={3} padding={4} background="surface" radius="md" align="center">
+        <Stack direction="column" gap={1}>
+          <Text variant="label">Server function</Text>
+          <Text variant="caption" color="muted-fg">
+            {uptime === undefined
+              ? 'serverUptime() is in the same file as this button, and runs on the server.'
+              : \`The server has been up for \${uptime} seconds.\`}
+          </Text>
+        </Stack>
+        <Action size="sm" onPress={async () => setUptime(await serverUptime())}>Ask the server</Action>
+      </Stack>
 ${syncNote}${featureCardJsx}
       {/* ── Next steps ───────────────────────────────────────────────── */}
       <Stack direction="column" gap={3} padding={4} background="surface" radius="md">
         <Text variant="label">Next steps</Text>
         <Stack direction="column" gap={2}>
           <Text variant="body" color="muted-fg">
-            Edit <Text variant="code">src/App.blazefw.tsx</Text> — the compiler auto-splits
-            server and client bundles, no annotations needed.
+            Edit <Text variant="code">src/App.blazefw.tsx</Text>. The compiler splits it: after a build,{' '}
+            <Text variant="code">dist-server/</Text> has the server function and{' '}
+            <Text variant="code">dist/</Text> has a call to it.
           </Text>
           <Text variant="body" color="muted-fg">
             Add more UI with <Text variant="code">Stack</Text>, <Text variant="code">Text</Text>,{' '}

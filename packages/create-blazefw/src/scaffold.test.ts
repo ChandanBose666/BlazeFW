@@ -135,6 +135,23 @@ describe('scaffold — package.json', () => {
     assert.doesNotMatch(run([]).viteConfig, /proxy/);
   });
 
+  it('builds the server that answers the starter\'s server function, and can start it', () => {
+    const { pkg, read, appComponent } = run([]);
+    assert.match(appComponent, /export async function serverUptime\(\)[^}]*process\.uptime\(\)/);
+    assert.match(pkg.scripts['build']!, /vite build && vite build --ssr$/);
+    assert.equal(pkg.scripts['start'], 'node dist-server/server.js');
+    assert.ok(pkg.dependencies['@blazefw/server'], 'the built server imports it');
+    assert.match(read('.gitignore'), /^dist-server\/$/m);
+  });
+
+  it('gives a built app the address of the sync server, which its own server does not answer', () => {
+    const { appComponent, read } = run(['sync']);
+    const port = /port: (\d+)/.exec(read('src/sync-server.js'))?.[1];
+    assert.match(appComponent, new RegExp(`import\\.meta\\.env\\.DEV \\? undefined : 'ws://localhost:${port}/sync'`));
+    assert.match(appComponent, /useSync\('demo', 'welcome-doc', \{ serverUrl \}\)/);
+    assert.doesNotMatch(run([]).appComponent, /serverUrl/);
+  });
+
   it('merges feature scripts (a11y adds audit scripts)', () => {
     const { pkg } = run(['a11y']);
     assert.ok(pkg.scripts['a11y:audit']);
@@ -162,6 +179,7 @@ describe('scaffold — generated app', () => {
   it('is branded BlazeFW (no legacy "ultimate"/"nexus" names)', () => {
     const { appComponent } = run(['sync']);
     assert.match(appComponent, /Powered by BlazeFW/);
+    assert.doesNotMatch(appComponent, /render everywhere/i); // it renders for the web only
     assert.match(appComponent, /github\.com\/ChandanBose666\/BlazeFW/);
     assert.doesNotMatch(appComponent, /ultimate/i);
     assert.doesNotMatch(appComponent, /nexus/i);
@@ -171,6 +189,23 @@ describe('scaffold — generated app', () => {
     const { read } = run([]);
     assert.doesNotMatch(read('.gitignore'), /ultimate/i);
     assert.doesNotMatch(read('.gitignore'), /nexus/i);
+  });
+});
+
+describe('README', () => {
+  const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
+
+  it('only shows options the CLI has', () => {
+    const cli = readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8');
+    for (const [flag] of readme.matchAll(/(?<=create-blazefw[^\n]*\s)--[a-z-]+/g)) assert.ok(cli.includes(flag), flag);
+    assert.doesNotMatch(readme, /Renderer target/);
+  });
+
+  it('lists the files that are really written', () => {
+    const { destDir } = run(['sync', 'sidecar', 'inspector', 'snapshot', 'a11y']);
+    const written = readdirSync(destDir, { recursive: true, withFileTypes: true }).filter((f) => f.isFile()).map((f) => f.name).sort();
+    const listed = [...readme.matchAll(/^[│ ]*[├└]── ([\w.-]+\.\w+|\.gitignore)\b/gm)].map((m) => m[1]!).sort();
+    assert.deepEqual(listed, written);
   });
 });
 
