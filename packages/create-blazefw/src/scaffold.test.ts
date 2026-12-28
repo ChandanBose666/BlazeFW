@@ -151,6 +151,15 @@ describe('scaffold — package.json', () => {
     assert.doesNotMatch(server, /public: true/);
   });
 
+  it('keeps documents in a file that neither git nor the dev server gives away', () => {
+    const { viteConfig, appComponent, read } = run(['sync']);
+    assert.match(read('src/sync-server.js'), /file: process\.env\.SYNC_FILE \?\? new URL\('\.\.\/data\/sync\.db', import\.meta\.url\)/);
+    assert.equal(read('data/.gitignore'), '*\n!.gitignore\n');
+    assert.match(viteConfig, /deny: \['\.env', [^\]]*'sync\.db\*'\]/);
+    assert.match(appComponent, /\[doc, ping, status, saved\] = useSync/);
+    assert.doesNotMatch(run([]).viteConfig, /deny/);
+  });
+
   it('builds the server that answers the starter\'s server function, and can start it', () => {
     const { pkg, read, appComponent } = run([]);
     assert.match(appComponent, /export async function serverUptime\(\)[^}]*process\.uptime\(\)/);

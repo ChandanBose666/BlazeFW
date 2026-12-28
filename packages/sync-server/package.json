@@ -1,6 +1,6 @@
 {
   "name": "@blazefw/sync-server",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "description": "Blazefw WebSocket sync server — binary CRDT transport for Zero-Fetch Sync",
   "main": "./dist/index.js",

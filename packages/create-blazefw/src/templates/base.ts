@@ -71,6 +71,8 @@ export function viteConfig(features: FeatureId[]): string {
     ? `
   server: {
     proxy: { '/sync': { target: 'ws://localhost:4000', ws: true } },
+    // Vite's own list, and the file with the documents. Otherwise dev would serve it.
+    fs: { deny: ['.env', '.env.*', '*.{crt,pem}', '**/.git/**', 'sync.db*'] },
   },`
     : '';
 
@@ -232,7 +234,7 @@ ${features.map((f) => {
           <Text variant="label">Zero-Fetch Sync</Text>
           <Text variant="caption" color="muted-fg">
             {doc.ping
-              ? \`Last ping \${doc.ping}. Open this page in a second tab to see it there too.\`
+              ? \`Last ping \${doc.ping}\${saved ? ', saved' : ''}. Every open tab shows it, and it is still here after the last one closes.\`
               : status === 'connected'
                 ? 'Connected. Press Ping, and every open tab shows it.'
                 : 'Not connected. Start the server with node src/sync-server.js.'}
@@ -254,7 +256,7 @@ const serverUrl = import.meta.env.DEV ? undefined : 'ws://localhost:4000/sync';
     : '';
 
   const syncHook = features.includes('sync')
-    ? `\n  const [doc, ping, status] = useSync('demo', 'welcome-doc', { serverUrl });\n`
+    ? `\n  const [doc, ping, status, saved] = useSync('demo', 'welcome-doc', { serverUrl });\n`
     : '';
 
   return `import { useState } from 'react';

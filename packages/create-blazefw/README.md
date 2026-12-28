@@ -51,6 +51,8 @@ my-app/
 │   ├── a11y-setup.tsx       — with Accessibility Layer
 │   └── components/
 │       └── SnapshotWrapper.tsx  — with Snapshot Boundary
+├── data/
+│   └── .gitignore           — with Zero-Fetch Sync: keeps the documents saved here out of git
 ├── index.html
 ├── vite.config.ts           — wired to @blazefw/vite-plugin
 ├── tsconfig.json
@@ -88,6 +90,9 @@ The built server doesn't answer `/sync`. Run `src/sync-server.js` next to it, an
 put its address in `serverUrl` at the top of `src/App.blazefw.tsx`.
 
 - It listens on `localhost` only. Set `HOST=0.0.0.0` where others have to reach it.
+- It keeps the documents in `data/sync.db`, and needs Node 22.13 or newer for that. Set
+  `SYNC_FILE` to a path on a disk that outlives a deploy, such as a volume. Inside a
+  container without one, the documents are gone with the container.
 - `before()` in that file says who may use which document. It allows the starter's
   own document and refuses the rest, so add yours there.
 - It takes connections from pages on the same host name. For a page on another one,
@@ -123,7 +128,7 @@ npm install -D @blazefw/compiler @blazefw/vite-plugin @vitejs/plugin-react@4 vit
 
 # Add sync
 npm install @blazefw/core @blazefw/crdt
-npm install @blazefw/sync-server   # server-side
+npm install @blazefw/sync-server   # server-side, on Node 22.13+ to keep documents
 
 # Add a11y
 npm install @blazefw/a11y
