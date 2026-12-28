@@ -5,6 +5,7 @@ use swc_core::ecma::ast::{
     UnaryExpr, UnaryOp,
 };
 use swc_core::ecma::visit::{Visit, VisitWith};
+use crate::slicer::classifier::unwrap_expr;
 use crate::triggers::{is_server_module, Trigger, SERVER_ENV_TRIGGERS};
 
 /// Walks the AST and collects server-only triggers:
@@ -50,6 +51,17 @@ pub(crate) fn str_value(s: &swc_core::ecma::ast::Str) -> String {
     s.value.to_string_lossy().into_owned()
 }
 
+/// The module name in `import("x")`, `require("x")` or the same with backquotes.
+pub(crate) fn literal_specifier(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Lit(Lit::Str(s)) => Some(str_value(s)),
+        Expr::Tpl(t) if t.exprs.is_empty() => {
+            t.quasis.first().map(|q| q.raw.to_string())
+        }
+        _ => None,
+    }
+}
+
 /// `process.env.NODE_ENV`, which bundlers replace with a plain string.
 fn is_node_env(expr: &MemberExpr) -> bool {
     let MemberProp::Ident(leaf) = &expr.prop else { return false };
@@ -58,6 +70,15 @@ fn is_node_env(expr: &MemberExpr) -> bool {
     leaf.sym.as_ref() == "NODE_ENV"
         && env_prop.sym.as_ref() == "env"
         && matches!(env.obj.as_ref(), Expr::Ident(p) if p.sym.as_ref() == "process")
+}
+
+/// The property name in `a.b` and `a["b"]`.
+fn static_prop(prop: &MemberProp) -> Option<String> {
+    match prop {
+        MemberProp::Ident(i) => Some(i.sym.to_string()),
+        MemberProp::Computed(c) => literal_specifier(&c.expr),
+        MemberProp::PrivateName(_) => None,
+    }
 }
 
 impl Visit for SecretScanner {
@@ -86,17 +107,26 @@ impl Visit for SecretScanner {
             _ => false,
         };
         if loads_module {
-            if let Some(Expr::Lit(Lit::Str(s))) = call.args.first().map(|a| a.expr.as_ref()) {
-                self.check_import(&str_value(s));
+            if let Some(src) = call.args.first().and_then(|a| literal_specifier(&a.expr)) {
+                self.check_import(&src);
             }
         }
         call.visit_children_with(self);
     }
 
     fn visit_member_expr(&mut self, expr: &MemberExpr) {
-        if !is_node_env(expr) {
-            expr.visit_children_with(self);
+        if is_node_env(expr) {
+            return;
         }
+        // `globalThis.process`: the name is a property here, not an identifier.
+        if let (Expr::Ident(obj), Some(prop)) = (unwrap_expr(&expr.obj), static_prop(&expr.prop)) {
+            let is_global = matches!(obj.sym.as_ref(), "globalThis" | "global" | "self")
+                && self.globals.is_none_or(|g| obj.ctxt == g);
+            if is_global && SERVER_ENV_TRIGGERS.contains(&prop.as_str()) {
+                self.triggers.push(Trigger::Server(prop));
+            }
+        }
+        expr.visit_children_with(self);
     }
 
     /// Catches every other use of `process`: `process.env.X`, `const { X } = process.env`.

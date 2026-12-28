@@ -410,3 +410,93 @@ fn server_exports_pass_through_index_files() {
     assert_eq!(analyze(src, &hints).unwrap().server_exports, ["all", "database", "db"]);
     assert_eq!(analyze("export * from 'some-pkg';", &hints).unwrap().server_exports, ["*"]);
 }
+
+// --- ways around the split that once worked --------------------------------
+
+const BUTTON: &str = "export function App() { return <button onClick={() => getUser('1')}>Load</button>; }";
+
+/// `setup`, then a server function using `expr`, then a button calling it.
+fn client_of(setup: &str, expr: &str) -> String {
+    slice(&format!(
+        "{setup}\nexport async function getUser(id: string) {{ return {expr} + 'RULE' + id; }}\n{BUTTON}"
+    ))
+    .client_js
+}
+
+#[test]
+fn a_value_filled_in_by_server_code_is_server_code() {
+    for (setup, expr) in [
+        ("import pg from 'pg';\nlet pool: any;\npool = new pg.Pool('hunter2');", "pool.query(id)"),
+        ("const c: any = {};\nc.url = process.env.DB ?? 'hunter2';", "c.url"),
+        ("const c: any = {};\nObject.assign(c, { url: process.env.DB ?? 'hunter2' });", "c.url"),
+        ("const m = new Map();\nm.set('db', process.env.DB ?? 'hunter2');", "m.get('db')"),
+        ("let u: any;\n({ DB: u = 'hunter2' } = process.env as any);", "u"),
+        ("let u: any;\nfunction init() { u = process.env.DB ?? 'hunter2'; }\ninit();", "u"),
+    ] {
+        assert_hidden(&client_of(setup, expr), &["hunter2", "RULE"]);
+    }
+}
+
+#[test]
+fn reading_a_value_next_to_server_code_does_not_move_it() {
+    let r = slice(
+        r#"
+const title = 'Hi';
+const seen = new Map();
+export async function getUser(id: string) { console.log(title); seen.set(id, process.env.X); return 1; }
+export function App() { return <button onClick={() => getUser('1')}>{title}</button>; }
+"#,
+    );
+    assert!(r.client_js.contains("title = 'Hi'"), "{}", r.client_js);
+}
+
+#[test]
+fn a_namespace_counts_as_a_declaration() {
+    let js = client_of(
+        "import pg from 'pg';\nnamespace db { export const pool = new pg.Pool('hunter2'); }",
+        "db.pool.query(id)",
+    );
+    assert_hidden(&js, &["hunter2", "RULE"]);
+}
+
+#[test]
+fn every_way_to_reach_the_environment_counts() {
+    for setup in [
+        "const u = globalThis.process.env.DB;",
+        "const u = (globalThis as any)['process'].env.DB;",
+        "const u = process?.env?.DB;",
+        "declare const process: any;\nconst u = process.env.DB;",
+        "import { env } from 'process';\nconst u = env.DB;",
+        "declare const Bun: any;\nconst u = Bun.env.DB;",
+        "declare const Deno: any;\nconst u = Deno.env.get('DB');",
+    ] {
+        assert_hidden(&client_of(setup, "u"), &["RULE", "env"]);
+    }
+}
+
+#[test]
+fn a_module_name_in_backquotes_counts() {
+    let js = client_of("", "(await import(`node:fs`)).readFileSync('/srv/x')");
+    assert_hidden(&js, &["RULE", "/srv/x"]);
+}
+
+#[test]
+fn builtins_without_a_browser_version_count() {
+    for name in ["tls", "dns/promises", "worker_threads", "zlib", "process"] {
+        assert_hidden(&client_of(&format!("import x from '{name}';"), "x.y"), &["RULE"]);
+    }
+    let r = slice("import p from 'process/browser';\nexport const a = p.title;");
+    assert!(r.client_js.contains("process/browser"));
+}
+
+#[test]
+fn re_exports_of_server_code_are_dropped_or_refused() {
+    let hints = [known("./db", Some(&["db"])), known("some-pkg", None)];
+    let client = |src: &str| Transformer::transform_with(src, &hints).unwrap().client_js;
+    let js = client("export { db as store, label } from './db';\nexport * from 'some-pkg';");
+    assert!(js.contains("export { label } from './db'"), "{js}");
+    assert_hidden(&js, &["store", "some-pkg"]);
+    assert_hidden(&client("export { db } from './db';\nexport * as all from './db';"), &["./db"]);
+    let e = Transformer::transform_with("export * from './db';", &hints).unwrap_err().to_string();
+    assert!(e.contains("line 1") && e.contains("one by one"), "{e}");
+}

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use serde::Deserialize;
-use swc_core::common::{Globals, Mark, Span, SyntaxContext, GLOBALS};
+use swc_core::common::{Globals, Mark, Span, Spanned, SyntaxContext, GLOBALS};
 use swc_core::ecma::ast::*;
 use swc_core::ecma::transforms::base::resolver;
 use swc_core::ecma::visit::{Visit, VisitMutWith, VisitWith};
@@ -123,6 +123,8 @@ pub(crate) struct ItemInfo {
     pub client: bool,
     /// Top-level names this item uses at runtime (types excluded).
     pub refs: HashSet<String>,
+    /// Top-level names whose value this item sets or fills.
+    writes: HashSet<String>,
     span: Span,
     is_import: bool,
     /// Uses hooks or produces JSX, so it belongs to the rendered page.
@@ -152,13 +154,71 @@ impl ItemInfo {
 struct UsageCollector {
     top_level: SyntaxContext,
     refs: HashSet<String>,
+    writes: HashSet<String>,
+    /// Inside a function body, which may run later, or never.
+    in_function: bool,
     jsx: bool,
     hook: bool,
+}
+
+impl UsageCollector {
+    fn new(top_level: SyntaxContext) -> Self {
+        Self {
+            top_level,
+            refs: HashSet::new(),
+            writes: HashSet::new(),
+            in_function: false,
+            jsx: false,
+            hook: false,
+        }
+    }
+
+    /// Records `a` for a write to `a`, `a.b` or `a.b[c]`.
+    fn write_to(&mut self, expr: &Expr) {
+        match unwrap_expr(expr) {
+            Expr::Ident(i) if i.ctxt == self.top_level => {
+                self.writes.insert(i.sym.to_string());
+            }
+            Expr::Member(m) => self.write_to(&m.obj),
+            Expr::TsNonNull(n) => self.write_to(&n.expr),
+            _ => {}
+        }
+    }
 }
 
 impl Visit for UsageCollector {
     fn visit_ts_type(&mut self, _: &TsType) {}
     fn visit_ts_type_ann(&mut self, _: &TsTypeAnn) {}
+
+    fn visit_function(&mut self, f: &Function) {
+        let outer = std::mem::replace(&mut self.in_function, true);
+        f.visit_children_with(self);
+        self.in_function = outer;
+    }
+
+    fn visit_arrow_expr(&mut self, a: &ArrowExpr) {
+        let outer = std::mem::replace(&mut self.in_function, true);
+        a.visit_children_with(self);
+        self.in_function = outer;
+    }
+
+    fn visit_assign_expr(&mut self, a: &AssignExpr) {
+        match &a.left {
+            AssignTarget::Simple(SimpleAssignTarget::Ident(i)) => {
+                self.write_to(&Expr::Ident(i.id.clone()));
+            }
+            AssignTarget::Simple(SimpleAssignTarget::Member(m)) => self.write_to(&m.obj),
+            AssignTarget::Pat(p) => {
+                let mut targets = PatTargets(vec![]);
+                p.visit_with(&mut targets);
+                for t in targets.0 {
+                    self.write_to(&Expr::Ident(t));
+                }
+            }
+            _ => {}
+        }
+        a.visit_children_with(self);
+    }
 
     fn visit_ident(&mut self, ident: &Ident) {
         if ident.ctxt == self.top_level {
@@ -184,6 +244,17 @@ impl Visit for UsageCollector {
                 _ => None,
             };
             self.hook |= name.is_some_and(is_hook_name);
+
+            // While the file loads, `config.set(...)` and `Object.assign(config, ...)`
+            // fill `config`. Inside a function they are everyday reads and writes.
+            if let (false, Expr::Member(m)) = (self.in_function, callee.as_ref()) {
+                self.write_to(&m.obj);
+                if matches!(m.obj.as_ref(), Expr::Ident(o) if o.sym.as_ref() == "Object") {
+                    if let Some(target) = call.args.first() {
+                        self.write_to(&target.expr);
+                    }
+                }
+            }
         }
         call.visit_children_with(self);
     }
@@ -198,6 +269,16 @@ fn is_hook_name(name: &str) -> bool {
 // ---------------------------------------------------------------------------
 // Internal: name extraction helpers
 // ---------------------------------------------------------------------------
+
+/// Every variable a destructuring assignment sets: `[a, { b }] = ...`.
+struct PatTargets(Vec<Ident>);
+
+impl Visit for PatTargets {
+    fn visit_binding_ident(&mut self, b: &BindingIdent) {
+        self.0.push(b.id.clone());
+    }
+    fn visit_expr(&mut self, _: &Expr) {}
+}
 
 /// Every name a pattern binds: `a`, `{ a, b: c }`, `[a, ...rest]`.
 struct BindingNames(Vec<String>);
@@ -220,6 +301,11 @@ fn decl_names(decl: &Decl) -> Vec<String> {
             }
             names.0
         }
+        Decl::TsEnum(e) => vec![e.id.sym.to_string()],
+        Decl::TsModule(m) if !m.declare => match &m.id {
+            TsModuleName::Ident(i) => vec![i.sym.to_string()],
+            TsModuleName::Str(_) => vec![],
+        },
         _ => vec![],
     }
 }
@@ -317,6 +403,23 @@ fn is_type_only(item: &ModuleItem) -> bool {
     }
 }
 
+/// `declare const x: T`, `declare function f(): T`, `declare global { ... }`.
+fn is_ambient(item: &ModuleItem) -> bool {
+    let decl = match item {
+        ModuleItem::Stmt(Stmt::Decl(d)) => d,
+        ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(e)) => &e.decl,
+        _ => return false,
+    };
+    match decl {
+        Decl::Var(v) => v.declare,
+        Decl::Fn(f) => f.declare,
+        Decl::Class(c) => c.declare,
+        Decl::TsEnum(e) => e.declare,
+        Decl::TsModule(m) => m.declare,
+        _ => false,
+    }
+}
+
 /// Names exported through `export { a, b as c }` or `export default a`.
 fn names_exported_elsewhere(module: &Module) -> HashSet<String> {
     let mut names = HashSet::new();
@@ -405,6 +508,11 @@ impl Classifier {
             let unresolved = Mark::new();
             let top_level = Mark::new();
             let mut module = module.clone();
+            // `declare const process: any` describes a global. The resolver would
+            // take it for a variable of this file and hide the global from us.
+            for item in module.body.iter_mut().filter(|i| is_ambient(i)) {
+                *item = ModuleItem::Stmt(Stmt::Empty(EmptyStmt { span: item.span() }));
+            }
             module.visit_mut_with(&mut resolver(unresolved, top_level, true));
             Self::classify_resolved(
                 &module,
@@ -432,12 +540,7 @@ impl Classifier {
             .iter()
             .map(|item| {
                 let names = module_item_names(item);
-                let mut usage = UsageCollector {
-                    top_level: top,
-                    refs: HashSet::new(),
-                    jsx: false,
-                    hook: false,
-                };
+                let mut usage = UsageCollector::new(top);
                 let mut cap = CapabilityScanner::for_globals(globals);
                 let mut sec = SecretScanner::for_globals(globals, known.sources());
                 let is_import = matches!(item, ModuleItem::ModuleDecl(ModuleDecl::Import(_)));
@@ -478,8 +581,9 @@ impl Classifier {
                     via,
                     client: cap.is_client(),
                     is_import,
-                    span: swc_core::common::Spanned::span(item),
+                    span: item.span(),
                     refs: usage.refs,
+                    writes: usage.writes,
                     names,
                     ui,
                     hook: usage.hook,
@@ -508,6 +612,19 @@ impl Classifier {
             });
         }
 
+        for (item, info) in module.body.iter().zip(&items).filter(|_| may_cross) {
+            let ModuleItem::ModuleDecl(ModuleDecl::ExportAll(e)) = item else { continue };
+            let source = str_value(&e.src);
+            if !e.type_only && known.namespace(&source) && !known.all(&source) {
+                errors.push(BoundaryError {
+                    message: format!(
+                        "`export * from \"{source}\"` passes on server code. Export the names the browser needs one by one."
+                    ),
+                    span: info.span,
+                });
+            }
+        }
+
         // Nothing renders on the server yet, so a page could never show it.
         for item in items.iter().filter(|i| may_cross && i.server && i.component && i.exported) {
             if !(item.client || item.hook) {
@@ -524,9 +641,23 @@ impl Classifier {
 
         // Pass 2 — spread server code to its users until nothing changes
         loop {
+            // `let pool; pool = new Pool(SECRET)`: what server code puts into a
+            // value makes that value server code.
+            let filled: HashSet<&str> = items
+                .iter()
+                .filter(|i| i.server)
+                .flat_map(|i| i.writes.iter().map(String::as_str))
+                .collect();
             let newly_server: Vec<usize> = (0..items.len())
                 .filter(|&i| {
                     let item = &items[i];
+                    if !item.server
+                        && !item.callable
+                        && !item.is_import
+                        && item.names.iter().any(|n| filled.contains(n.as_str()))
+                    {
+                        return true;
+                    }
                     !item.server
                         && !item.is_import
                         && (!may_cross || (!item.client && !item.ui))

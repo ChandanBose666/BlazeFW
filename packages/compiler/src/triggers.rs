@@ -17,8 +17,8 @@ pub const CLIENT_TRIGGERS: &[&str] = &[
     "location",
 ];
 
-/// Server-only indicators: environment access and database package imports.
-pub const SERVER_ENV_TRIGGERS: &[&str] = &["process"];
+/// Globals that only exist on a server: Node's, Deno's and Bun's.
+pub const SERVER_ENV_TRIGGERS: &[&str] = &["process", "Deno", "Bun"];
 
 /// Database/server-only packages that must never run in the browser. Matched by
 /// whole package name, so `path` does not match `path-to-regexp`.
@@ -60,13 +60,29 @@ pub const SERVER_IMPORT_TRIGGERS: &[&str] = &[
     "http",
     "https",
     "stream",
+    "async_hooks",
+    "cluster",
+    "dgram",
+    "dns",
+    "http2",
+    "inspector",
+    "module",
+    "perf_hooks",
+    "readline",
+    "repl",
+    "tls",
+    "v8",
+    "vm",
+    "worker_threads",
+    "zlib",
 ];
 
 /// Is `src` (an import specifier) a module that only exists on the server?
 /// Any `node:` import counts. Otherwise the package name has to match exactly,
 /// with or without a subpath (`mysql2/promise`, `fs/promises`).
 pub fn is_server_module(src: &str) -> bool {
-    if src.starts_with("node:") {
+    // `process/browser` is the stand-in for browsers, so only the bare name.
+    if src.starts_with("node:") || src == "process" {
         return true;
     }
     SERVER_IMPORT_TRIGGERS.iter().any(|t| {

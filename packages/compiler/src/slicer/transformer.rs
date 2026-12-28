@@ -6,10 +6,10 @@ use swc_core::ecma::codegen::{Config, Emitter, text_writer::JsWriter};
 use swc_core::ecma::parser::{lexer::Lexer, Parser, StringInput, Syntax, TsSyntax};
 use swc_core::ecma::visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 use super::classifier::{
-    unwrap_expr, Classifier, DeclKind, ItemInfo, ServerImport, ServerImports,
+    export_name, unwrap_expr, Classifier, DeclKind, ItemInfo, ServerImport, ServerImports,
 };
 use crate::accessibility_scanner::{AccessibilityScanner, AccessibilityViolation};
-use crate::secret_scanner::str_value;
+use crate::secret_scanner::{literal_specifier, str_value};
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -367,6 +367,7 @@ fn build_client_module(
         body: body
             .into_iter()
             .filter(|item| !is_server_import(item, known))
+            .filter_map(|item| without_server_reexports(item, known))
             .filter_map(|item| without_exports(item, &removed_names))
             .filter_map(|item| without_imports(item, &unused))
             .collect(),
@@ -381,6 +382,29 @@ fn is_server_import(item: &ModuleItem, known: &ServerImports) -> bool {
     let source = str_value(&i.src);
     !i.type_only
         && (known.all(&source) || (i.specifiers.is_empty() && known.touches_server(&source)))
+}
+
+/// `export { db, label } from './db'` keeps only `label`. (`export *` from such a
+/// file is refused earlier, unless all of it is server code.)
+fn without_server_reexports(item: ModuleItem, known: &ServerImports) -> Option<ModuleItem> {
+    match item {
+        ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(mut e)) if e.src.is_some() && !e.type_only => {
+            let source = str_value(e.src.as_ref()?);
+            let before = e.specifiers.len();
+            e.specifiers.retain(|s| match s {
+                ExportSpecifier::Named(n) => {
+                    n.is_type_only || !known.is_server(&source, &export_name(&n.orig))
+                }
+                ExportSpecifier::Namespace(_) => !known.namespace(&source),
+                ExportSpecifier::Default(_) => !known.is_server(&source, "default"),
+            });
+            (before == 0 || !e.specifiers.is_empty())
+                .then_some(ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(e)))
+        }
+        ModuleItem::ModuleDecl(ModuleDecl::ExportAll(e))
+            if !e.type_only && known.all(&str_value(&e.src)) => None,
+        other => Some(other),
+    }
 }
 
 /// Server module: everything except code that touches browser globals.
@@ -538,8 +562,8 @@ impl Visit for RuntimeImports {
     fn visit_call_expr(&mut self, call: &CallExpr) {
         let loads = matches!(&call.callee, Callee::Import(_))
             || matches!(&call.callee, Callee::Expr(e) if matches!(e.as_ref(), Expr::Ident(i) if i.sym.as_ref() == "require"));
-        if let (true, Some(Expr::Lit(Lit::Str(s)))) = (loads, call.args.first().map(|a| a.expr.as_ref())) {
-            self.0.push(str_value(s));
+        if let (true, Some(arg)) = (loads, call.args.first()) {
+            self.0.extend(literal_specifier(&arg.expr));
         }
         call.visit_children_with(self);
     }
