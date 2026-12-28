@@ -26,7 +26,8 @@ import {
   writeEndpoints,
   type Endpoint,
 } from "./server-build.js";
-import { IN_NODE_MODULES, ServerGraph, SOURCE_FILE, type PackageOptions } from "./server-graph.js";
+import { findSecrets } from "./secrets.js";
+import { IN_NODE_MODULES, isServerFile, ServerGraph, SOURCE_FILE, type PackageOptions } from "./server-graph.js";
 
 export interface BlazefwPluginOptions {
   /**
@@ -323,6 +324,28 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
       });
     },
 
+    // The last look at what visitors get. A warning, because some keys are meant
+    // to be public and only the author knows.
+    generateBundle(_, bundle) {
+      if (isSSRBuild) return;
+      for (const chunk of Object.values(bundle)) {
+        if (chunk.type !== "chunk") continue;
+        const inModules = Object.entries(chunk.modules).flatMap(([id, m]) =>
+          findSecrets(m.code ?? "").map((s) => ({ ...s, where: id.split("?")[0]!.replace(/^\0/, "") })),
+        );
+        // Minifying and `define` run last, so look at the finished text as well.
+        const rest = findSecrets(chunk.code)
+          .filter((s) => !inModules.some((m) => m.shown === s.shown))
+          .map((s) => ({ ...s, where: chunk.fileName }));
+        for (const { kind, shown, where } of [...inModules, ...rest]) {
+          this.warn(
+            `[blazefw] ${where} puts what looks like ${kind} in the browser bundle: ${shown}\n` +
+              `Read it from process.env in a server function, or keep it in a *.server.ts file.`,
+          );
+        }
+      }
+    },
+
     writeBundle() {
       if (isBuild && !isSSRBuild) {
         writeEndpoints(config.cacheDir, config.root, endpoints.values());
@@ -387,7 +410,14 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
 
       const file = id.split("?")[0]!;
       if (isSSR || !SOURCE_FILE.test(file) || IN_NODE_MODULES.test(file) || /^\0/.test(id)) return null;
-      if (NOT_A_MODULE.test(id) || !(await graph.readsEnvironment(code))) return null;
+      if (NOT_A_MODULE.test(id)) return null;
+      if (isServerFile(file)) {
+        this.error(
+          `[blazefw] ${file} is a server file by its name, but it is part of the browser bundle.\n` +
+            `Only server functions in .blazefw files may import it.`,
+        );
+      }
+      if (!(await graph.readsEnvironment(code))) return null;
       this.error(
         `[blazefw] ${file} reads the server's environment (process.env), ` +
           `but this file is part of the browser bundle.\n` +
@@ -405,6 +435,7 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
     resolveId: plugin.resolveId,
     load: plugin.load,
     transform: plugin.transform,
+    generateBundle: plugin.generateBundle,
   };
 
   return plugin;

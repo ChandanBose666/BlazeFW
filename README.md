@@ -179,8 +179,11 @@ compiler which names lead to server code.
 **What is not caught**
 
 - a secret typed straight into a file that shows no sign of being server code:
-  `export const apiKey = "sk_live_..."`. Nothing sets that string apart from any
-  other. Read secrets from `process.env`
+  `export const apiKey = "..."`. Read secrets from `process.env`, or name the file
+  `*.server.ts`: nothing in it can reach the browser. That name is never needed
+  for files that already show they are server code. The build also warns about
+  strings with a telling format, such as `sk_live_...` or a database address with
+  a password, but it can't know every format
 - a function that needs no server resource but should not be public, such as a
   pricing rule. It counts as shared code and is sent to the browser
 - an exported function that only calls another exported server function. Both
@@ -946,7 +949,7 @@ pnpm dev
 
 ```bash
 cd packages/compiler  && cargo test   # Rust slicer + a11y scanner  (93 tests)
-cd packages/vite-plugin && pnpm test  # Vite plugin                 (41 tests)
+cd packages/vite-plugin && pnpm test  # Vite plugin                 (43 tests)
 cd packages/server    && pnpm test    # HTTP server                 (37 tests)
 cd packages/crdt      && cargo test   # CRDT WASM bridge            (12 tests)
 cd packages/web       && pnpm test    # Web renderer                (33 tests)

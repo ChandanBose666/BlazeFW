@@ -671,3 +671,52 @@ test("two server files stop the server build", async () => {
   await build(config);
   await assert.rejects(build({ ...config, build: { ssr: true } }), /Keep one of them/);
 });
+
+// --- secrets typed into plain files ----------------------------------------
+
+test("a *.server.ts file never reaches the browser, whatever is in it", async () => {
+  const keys = `export const key = "hunter2"; export default { key };`;
+  const App = (statement, expr) => `${statement}
+export async function getUser(id: string) { return fetch("https://x/SQLRULE" + id, { headers: { key: ${expr} } }).then((r) => r.json()); }
+${COMPONENT}`;
+  for (const files of [
+    { "App.blazefw.tsx": App(`import { key } from "./keys.server";`, "key"), "keys.server.ts": keys },
+    { "App.blazefw.tsx": App(`import k from "./keys.server.js";`, "k.key"), "keys.server.js": keys },
+    { "App.blazefw.tsx": App(`import { key } from "./lib";`, "key"), "lib/index.ts": `export * from "./keys.server";`, "lib/keys.server.ts": keys },
+    { "App.blazefw.tsx": App(`import { k } from "./wrap";`, "k()"), "wrap.ts": `import { key } from "./keys.server"; export const k = () => key;`, "keys.server.ts": keys },
+  ]) {
+    const text = await site(files, { build: { sourcemap: true } });
+    assertClean(text);
+    assert.match(text, /\/api\/__blazefw\/getUser/);
+  }
+  const stops = /keys\.server\.ts is a server file by its name/;
+  await assert.rejects(site({ "main.tsx": `import { key } from "./keys.server"; console.log(key);`, "keys.server.ts": keys }), stops);
+  await assert.rejects(site({ "App.blazefw.tsx": `import { key } from "./keys.server";
+declare const h: any;
+export function App() { return <p>{key}</p>; }`, "keys.server.ts": keys }), /`App` uses server code directly \(`key` from "\.\/keys\.server"\)/);
+});
+
+test("the build warns about strings that look like secrets", async () => {
+  // Put together here, so that scanners don't take this file for a leak.
+  const stripe = ["sk", "live", "0123456789abcdefABCDEF"].join("_");
+  const warnings = [];
+  const extra = { build: { rollupOptions: { onwarn: (w) => warnings.push(w.message) } } };
+  await site({
+    "main.tsx": `import { k } from "./pay"; import c from "./c.json"; console.log(k, c.db, import.meta.env.VITE_T);`,
+    "pay.ts": `export const k = "${stripe}";`,
+    "c.json": `{"db":"mysql://root:hunter2@db/prod"}`,
+    ".env": `VITE_T=${["ghp", "a".repeat(36)].join("_")}`,
+  }, extra);
+  const all = warnings.join("\n");
+  assert.equal(warnings.length, 3, all);
+  assert.match(all, /pay\.ts puts what looks like a Stripe secret key.*sk_live_\.\.\./);
+  assert.match(all, /c\.json puts what looks like a password in an address/);
+  assert.match(all, /a GitHub token/);
+  assert.ok(!all.includes("hunter2") && !all.includes(stripe));
+
+  warnings.length = 0;
+  await site({
+    "main.tsx": `console.log("https://user@host/x", "https://a.b/c:d@e", "pk_live_0123456789abcdef", "sk-learn-is-a-package-name", \`https://\${location.host}:80/@x\`);`,
+  }, extra);
+  assert.deepEqual(warnings, []);
+});
