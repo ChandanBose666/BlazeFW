@@ -108,9 +108,6 @@ async function main(): Promise<void> {
     '# by @blazefw/compiler — no annotations needed. Docs & compiler setup:',
     '#   https://github.com/ChandanBose666/BlazeFW',
     ...(notes.length > 0 ? ['', '# Feature notes:', ...notes.map((n) => `# ${n}`)] : []),
-    ...(features.includes('sync')
-      ? ['', '# Start the sync server in a separate terminal:', `  node ${projectName}/src/sync-server.js`]
-      : []),
   ].join('\n');
 
   note(nextSteps, 'Next steps');

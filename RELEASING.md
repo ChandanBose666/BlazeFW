@@ -17,10 +17,17 @@ How to publish the `@blazefw/*` packages (and `create-blazefw`) to npm.
 
 | Package | npm now | this release | why it changed |
 |---|---|---|---|
-| `create-blazefw` | 0.2.0 | **0.2.1** | the starter has a server function, builds its server and has a `start` script; its README matches what it does |
+| `@blazefw/sync-server` | 0.1.5 | **0.2.0** | says who may use a document; doesn't start without an answer. `host` and `store` work, and there are limits |
+| `@blazefw/core` | 0.2.0 | **0.2.1** | `useSync` keeps documents apart, keeps early writes and has a `status` |
+| `create-blazefw` | 0.2.0 | **0.2.2** | the starter has a server function, builds its server and has a `start` script; its sync server serves the starter's own document only |
 
-Nothing else changed since 0.2.0 (28 December 2026), and the new starter works with
-the 0.2.0 packages.
+Publish all three together: the starter asks for the new versions of the other two.
+
+Afterwards, point people on the old sync server to the new one:
+
+```bash
+npm deprecate "@blazefw/sync-server@0.1.x" "Security fixes in 0.2.0. Please upgrade."
+```
 
 Don't publish `@blazefw/crdt` from a checkout without a WASM build: it has no
 `prepack`, so that would publish its stub.
@@ -80,6 +87,7 @@ pnpm dev
 
 - Open the page in two tabs and press Ping in one. Both show the time.
 - Stop the sync server, press Ping, start it again. The other tab catches up.
+- Put a second `useSync('other', 'x')` in the page: the console says that sync refused it.
 - Press "Ask the server". It says how long the server has been up.
 - Nothing red in the browser console.
 - Stop `pnpm dev`, run `pnpm start` and open port 3000. The same things work.
@@ -89,14 +97,16 @@ pnpm dev
 Once for each package in the table:
 
 ```bash
-npm dist-tag add create-blazefw@0.2.1 latest
+npm dist-tag add "@blazefw/sync-server@0.2.0" latest
+npm dist-tag add "@blazefw/core@0.2.1" latest
+npm dist-tag add create-blazefw@0.2.2 latest
 ```
 
 ### 6. Tag
 
 ```bash
-git tag -a create-blazefw-v0.2.1 -m "Release create-blazefw 0.2.1"
-git push origin create-blazefw-v0.2.1
+git tag -a sync-server-v0.2.0 -m "Release sync-server 0.2.0, core 0.2.1, create-blazefw 0.2.2"
+git push origin sync-server-v0.2.0
 ```
 
 ### 7. Move the demo to it

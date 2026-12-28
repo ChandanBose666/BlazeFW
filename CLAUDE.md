@@ -243,18 +243,21 @@ All four tasks of Phase 6 (Accessibility Layer) are done:
 - 6.4 Test utilities + CLI — 73 tests
 
 ## Optimistic rollback design decisions (Task 4.4)
-- Protocol: server sends single byte 0xFF (REJECTION_FRAME) when store.merge() throws on invalid bytes
-- Client (useSync): tracks `confirmedBytesRef` (last server-acknowledged snapshot) and `pendingKeysRef` (keys written optimistically since last confirmation)
-- On rejection frame: doc is reloaded from `confirmedBytesRef` via `loadDoc()`, pending keys cleared, `onRollback(rejectedKeys)` callback fired, React state dispatched as "rollback"
-- On successful server delta: `confirmedBytesRef` updated to `doc.save()`, `pendingKeysRef` cleared
+- Protocol: server sends single byte 0xFF (REJECTION_FRAME) when a client may only read, or store.merge() throws (invalid bytes, over a limit), then the current document
+- Client (`SyncSession`): `confirmed` is the last document from the server, `pending` the keys written since
+- On a rejection frame the doc is reloaded from `confirmed`, `pending` is cleared and `onRollback(rejectedKeys)` fires
+- Frames are handled one after the other: loading one is async
 - REJECTION_FRAME constant exported from both `@blazefw/core` and `@blazefw/sync-server` — same value (0xFF) used by both sides
-- 46 total tests passing: @blazefw/core (23) + @blazefw/sync-server (23); rejection frame tests cover: single-byte detection, invalid-bytes trigger, no-broadcast-on-reject
 
 ## WebSocket sync server design decisions (Task 4.3)
 - Package: `packages/sync-server` (`@blazefw/sync-server`), pure Node.js, no React dependency
 - Uses `ws` WebSocketServer + `@automerge/automerge` v3 (JS, not WASM — runs in Node without a browser)
-- Protocol: connect → server sends full snapshot; subsequent binary frames = CRDT delta → merge + broadcast
-- `DocumentStore`: in-memory Map keyed by `collection/id` → Automerge document; `getBytes()`, `merge()`, `delete()`, `has()`, `size`
+- Access: `before({ request, collection, id })` returns "read" or "write" or throws `Refused`; the server doesn't start without it or `public: true`. `Origin` has to match the host name or `origins`. Asked again every `recheckSeconds` (access.ts)
+- A refusal is close code 4000 + HTTP status, which ends the client's attempts; 1011 and 1013 don't
+- Nothing a client sends may end the process: the `error` listener goes on the socket first, and `parseUrl` and `before` can't throw out of `handleConnection`
+- `measure.ts` reads an Automerge file's column table to know its size in memory before loading it: 20 KB can unpack to 20 MB
+- Protocol: connect → server sends full snapshot; subsequent binary frames = whole documents → merge + broadcast
+- `DocumentStore`: in-memory Map keyed by `JSON.stringify([collection, id])` → Automerge document; `getBytes()`, `merge()`, `delete()`, `has()`, `size`
 - `BlazeSyncServer`: wraps WebSocketServer; exposes `ready: Promise<void>` (await before connecting clients); `peerCount`, `documentCount`, `close()`
 - Factory helpers: `createSyncServer(opts)` (standalone) and `attachSyncServer(httpServer, opts)` (shared port with Express/Fastify)
 - GC: when last peer for a (collection, id) disconnects, the document is evicted from the store
@@ -262,16 +265,16 @@ All four tasks of Phase 6 (Accessibility Layer) are done:
 - URL scheme: `ws://<host>:<port>/sync/<collection>/<id>` — decoded with `decodeURIComponent`; invalid URLs close with code 4404
 - `pathPrefix` configurable (default `/sync`)
 - Test clients use `globalThis.WebSocket` (Node.js 22+ native) instead of the `ws` client — avoids ESM compat issues in `--experimental-vm-modules` mode
-- 21 tests: document-store (11) + integration server tests (10) including broadcast, no-echo, room isolation, persistence, GC, URL validation
 
 ## useSync hook design decisions (Task 4.2)
 - Package: `packages/core` (`@blazefw/core`), TypeScript ESM, peer depends on React ^18||^19
 - `crdt-loader.ts` — singleton async loader for the WASM module; init runs exactly once even with concurrent hook mounts; uses a module-level promise to dedup concurrent calls
-- `use-sync.ts` — `useSync(collection, id, options?)` returns `[state, update]`
+- `sync-session.ts` — `SyncSession`: one document from mount to unmount or switch, with its doc, socket, early writes and pending keys. Nothing is shared between two documents
+- `use-sync.ts` — `useSync(collection, id, options?)` returns `[state, update, status]`; `state` and `status` count only for the document asked for
   - `state`: `Record<string, string>` — snapshot of all root CRDT keys, updated on every incoming frame
-  - `update(key, value)`: applies local change to doc, dispatches optimistic state, sends `doc.save()` bytes to server over WebSocket
+  - `update(key, value)`: applies local change to doc, shows it, sends `doc.save()` bytes to server over WebSocket. Before the first frame it is kept, and applied unless the key already holds text
 - WebSocket URL: `ws[s]://<host>/sync/<collection>/<id>` (auto wss on HTTPS); overridable via `options.serverUrl`
-- First binary frame from server = full snapshot → loaded via `CrdtDoc.load()`; subsequent frames = deltas → merged via `CrdtDoc.merge()`
+- Every binary frame from the server is the whole document → merged via `CrdtDoc.merge()`
 - Empty binary frame (0 bytes) = server signals empty doc → hooks dispatches ready with empty state
 - WASM memory is freed (`doc.free()`) on hook unmount via `useEffect` cleanup
 - `ws.binaryType = "arraybuffer"` — frames arrive as `ArrayBuffer`, converted to `Uint8Array` before CRDT calls

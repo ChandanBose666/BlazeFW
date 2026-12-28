@@ -36,6 +36,8 @@ export async function loadCrdtModule(): Promise<CrdtModule> {
       moduleCache = mod;
       return mod;
     })();
+    // A failed download is no reason to never try again.
+    initPromise.catch(() => { initPromise = null; });
   }
 
   return initPromise;

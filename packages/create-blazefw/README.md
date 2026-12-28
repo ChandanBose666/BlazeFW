@@ -81,6 +81,12 @@ The repository's README also lists what the compiler doesn't catch.
 The built server doesn't answer `/sync`. Run `src/sync-server.js` next to it, and
 put its address in `serverUrl` at the top of `src/App.blazefw.tsx`.
 
+- It listens on `localhost` only. Set `HOST=0.0.0.0` where others have to reach it.
+- `before()` in that file says who may use which document. It allows the starter's
+  own document and refuses the rest, so add yours there.
+- It takes connections from pages on the same host name. For a page on another one,
+  add `origins: ['https://example.com']`.
+
 ## Add a feature after setup
 
 ```bash

@@ -14,7 +14,7 @@ import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
-import type { FeatureId } from './features.js';
+import { FEATURE_TEMPLATES, type FeatureId } from './features.js';
 import { mergePackageJson, scaffold } from './scaffold.js';
 
 const ROOT = mkdtempSync(join(tmpdir(), 'blazefw-scaffold-'));
@@ -109,6 +109,12 @@ describe('scaffold — package.json', () => {
     }
   });
 
+  it('prints one command to start the sync server, for inside the project', () => {
+    const cli = readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8');
+    assert.doesNotMatch(cli, /sync-server\.js/);
+    assert.match(FEATURE_TEMPLATES.sync().note, /\n  node src\/sync-server\.js$/);
+  });
+
   it('does not offer renderers that have no template', () => {
     const cli = readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8');
     assert.doesNotMatch(cli, /native|email/i);
@@ -133,6 +139,16 @@ describe('scaffold — package.json', () => {
     const port = /port: (\d+)/.exec(read('src/sync-server.js'))?.[1];
     assert.ok(port && viteConfig.includes(`ws://localhost:${port}`));
     assert.doesNotMatch(run([]).viteConfig, /proxy/);
+  });
+
+  it('lets the sync server serve the page\'s own document and nothing else, to this computer', () => {
+    const { appComponent, read } = run(['sync']);
+    const server = read('src/sync-server.js');
+    const [, collection, id] = /useSync\('([^']+)', '([^']+)'/.exec(appComponent)!;
+    assert.ok(server.includes(`collection === '${collection}' && id === '${id}'`));
+    assert.match(server, /throw new Refused/);
+    assert.match(server, /host: process\.env\.HOST \?\? 'localhost'/);
+    assert.doesNotMatch(server, /public: true/);
   });
 
   it('builds the server that answers the starter\'s server function, and can start it', () => {

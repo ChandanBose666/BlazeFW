@@ -227,13 +227,15 @@ ${features.map((f) => {
   const syncNote = features.includes('sync')
     ? `\n      {/* ── Sync status ───────────────────────────────────────────────── */}
       <Stack direction="row" gap={3} padding={4} background="surface" radius="md" align="center">
-        <Text variant="body">{synced ? '🟢' : '⚪'}</Text>
+        <Text variant="body">{status === 'connected' ? '🟢' : '⚪'}</Text>
         <Stack direction="column" gap={1}>
           <Text variant="label">Zero-Fetch Sync</Text>
           <Text variant="caption" color="muted-fg">
-            {synced
+            {doc.ping
               ? \`Last ping \${doc.ping}. Open this page in a second tab to see it there too.\`
-              : 'Start the server with node src/sync-server.js, reload, then press Ping.'}
+              : status === 'connected'
+                ? 'Connected. Press Ping, and every open tab shows it.'
+                : 'Not connected. Start the server with node src/sync-server.js.'}
           </Text>
         </Stack>
         <Action size="sm" onPress={() => ping('ping', new Date().toLocaleTimeString())}>Ping</Action>
@@ -252,7 +254,7 @@ const serverUrl = import.meta.env.DEV ? undefined : 'ws://localhost:4000/sync';
     : '';
 
   const syncHook = features.includes('sync')
-    ? `\n  const [doc, ping] = useSync('demo', 'welcome-doc', { serverUrl });\n  const synced = doc.ping !== undefined;\n`
+    ? `\n  const [doc, ping, status] = useSync('demo', 'welcome-doc', { serverUrl });\n`
     : '';
 
   return `import { useState } from 'react';

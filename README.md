@@ -421,20 +421,54 @@ Replace `fetch()` calls with a CRDT-powered WebSocket delta stream compiled to W
 
 ```tsx
 // What you'll write
-const [user, update] = useSync('users', userId);
-update('name', 'Alice');   // optimistic + synced to all peers instantly
+const [board, update] = useSync('boards', boardId);
+update('title', 'Launch');   // optimistic + synced to all peers instantly
 
 // What BlazeFW does invisibly
-// → opens a WebSocket to ws://<host>/sync/users/<id>
-// → receives binary "delta" patches (Automerge CRDT format)
+// → opens a WebSocket to ws://<host>/sync/boards/<id>
+// → receives the document (Automerge CRDT format) whenever someone changes it
 // → applies them locally via WASM — deterministic conflict resolution
 // → rolls back optimistically if the server sends a rejection frame (0xFF)
 ```
 
+### Who may use a synced document
+
+The sync server needs an answer to this before it starts. `before` is the same idea
+as in `blazefw.server.ts`: it runs before anyone gets a document, sees the request,
+and can throw `Refused`. What it returns is what this person may do.
+
+```ts
+import { createSyncServer, Refused } from '@blazefw/sync-server';
+
+createSyncServer({
+  port: 4000,
+  async before({ request, collection, id }) {
+    const user = await userFromCookie(request.headers.get('cookie'));
+    if (!user) throw new Refused(401, 'Sign in first');
+    const role = await roleOn(user, collection, id);
+    if (role === 'editor') return 'write';
+    if (role === 'viewer') return 'read';
+    throw new Refused(403);
+  },
+});
+```
+
+`public: true` in its place lets everyone in. The page sees a refusal as the third
+value of the hook: `const [board, update, status] = useSync(...)`. The rest is in
+[the sync server's README](packages/sync-server/README.md).
+
+**What sync doesn't do yet**
+
+- it merges fields, not text. When two people change the same field while apart, one
+  of the two values wins, for both
+- a document is gone when the last person closes it, unless you give the server a
+  `store`
+- every change sends the whole document with its history
+
 **Task 4.1** — `@blazefw/crdt`: Automerge (Rust) → WASM via `wasm-pack`; `CrdtDoc` API via `wasm-bindgen`
 **Task 4.2** — `useSync` hook in `@blazefw/core`: connects React to WASM CRDT state over WebSocket
 **Task 4.3** — `@blazefw/sync-server`: binary WebSocket server, per-document rooms, GC on disconnect
-**Task 4.4** — Optimistic rollback: `confirmedBytesRef` snapshots + 0xFF rejection frame protocol
+**Task 4.4** — Optimistic rollback: back to the server's last document on a 0xFF rejection frame
 
 ---
 
@@ -815,8 +849,8 @@ npx create-blazefw my-app
 │  # by @blazefw/compiler — no annotations needed. Docs & compiler setup:
 │  #   https://github.com/ChandanBose666/BlazeFW
 │
-│  # (sync pillar) Start the sync server in a separate terminal:
-│    node my-app/src/sync-server.js
+│  # [sync] Start the sync server in a separate terminal:
+│    node src/sync-server.js
 └
 ```
 
@@ -953,13 +987,13 @@ cd packages/server    && pnpm test    # HTTP server                 (37 tests)
 cd packages/crdt      && cargo test   # CRDT WASM bridge            (12 tests)
 cd packages/web       && pnpm test    # Web renderer                (37 tests)
 cd packages/email     && pnpm test    # Email renderer              (52 tests)
-cd packages/core      && pnpm test    # useSync hook + loader       (32 tests)
-cd packages/sync-server && pnpm test  # WebSocket sync server       (23 tests)
+cd packages/core      && pnpm test    # useSync hook + loader       (40 tests)
+cd packages/sync-server && pnpm test  # WebSocket sync server       (51 tests)
 cd packages/sidecar   && pnpm test    # Sidecar Worker              (49 tests)
 cd packages/inspector && pnpm test    # BlazeFW Inspector           (59 tests)
 cd packages/snapshot  && pnpm test    # Snapshot Boundary           (39 tests)
 cd packages/a11y      && pnpm test    # Accessibility Layer         (124 tests)
-cd packages/create-blazefw && pnpm test  # Scaffolder                (21 tests)
+cd packages/create-blazefw && pnpm test  # Scaffolder                (23 tests)
 cd apps/web           && pnpm test    # The live demo               (6 tests)
 ```
 
