@@ -76,6 +76,12 @@ Anyone who can open the page can call a server function. A `blazefw.server.ts`
 file [decides who may](https://github.com/ChandanBose666/BlazeFW#who-may-call-a-server-function).
 The repository's README also lists what the compiler doesn't catch.
 
+### Secrets
+
+`pnpm dev` puts `.env` into `process.env` for server functions. `start` doesn't:
+run `node --env-file=.env dist-server/server.js`, or set the variables where the
+server runs.
+
 ### Sync in production
 
 The built server doesn't answer `/sync`. Run `src/sync-server.js` next to it, and

@@ -1,6 +1,8 @@
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, relative } from "node:path";
+import { inspect } from "node:util";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Plugin, ResolvedConfig, Rollup } from "vite";
 
 type PluginContext = Rollup.PluginContext;
@@ -15,9 +17,11 @@ import {
   sendJson,
   toWebRequest,
 } from "./rpc.js";
+import { loadEnvFiles } from "./env.js";
 import { byName, isBlazeServer, isRefused, prepareArgs } from "@blazefw/server/dev";
 import {
   findServerFile,
+  outdated,
   RESOLVED_SERVER_ENTRY_ID,
   SERVER_ENTRY_ID,
   serverBuildConfig,
@@ -132,6 +136,9 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
   // The ordinary files each .blazefw file's split depends on.
   const helpersOf = new Map<string, string[]>();
 
+  // Exported async functions that go to the browser whole, by file.
+  const browserFunctions = new Map<string, string[]>();
+
   // Every server function the browser may call, and the file it lives in.
   const endpoints = new Map<string, Endpoint>();
 
@@ -168,10 +175,14 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
   async function slice(ctx: PluginContext, original: string, id: string, isSSR: boolean) {
     const file = id.split("?")[0]!;
     const code = constants.hide(original);
-    const { known, files } = await graph.serverImports(file, code, async (source, importer) => {
+    const withPlugins = async (source: string, importer: string) => {
       const found = await ctx.resolve(source, importer, { skipSelf: true });
       return found && !found.external ? found.id : undefined;
-    });
+    };
+    const server = await graph.serverImports(file, code, withPlugins);
+    const calls = await graph.callImports(file, code, withPlugins);
+    const known = [...server.known, ...calls.known];
+    const files = [...new Set([...server.files, ...calls.files])];
     // A helper that starts or stops using a server package changes the split.
     for (const helper of files) ctx.addWatchFile(helper);
     helpersOf.set(file, files);
@@ -184,6 +195,14 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
       entry = { source, sliced: await sliceSource(code, known) };
       cache.set(file, entry);
       registerEndpoints(file, entry.sliced.rpc);
+      browserFunctions.set(file, entry.sliced.browser_functions);
+      const old = isServerBuild ? outdated(config.cacheDir, config.root, file, entry.sliced.rpc) : [];
+      if (old.length > 0) {
+        ctx.error(
+          `[blazefw] ${old.join(", ")} in ${file} changed since the last \`vite build\`, which makes ` +
+            `the list of functions and their arguments. Run \`vite build\` first, then \`vite build --ssr\`.`,
+        );
+      }
       // Warnings, not errors: a rule can be wrong about a wrapped component.
       for (const v of a11y && !isServerBuild ? entry.sliced.violations : []) {
         ctx.warn(`[blazefw] <${v.element}>: ${v.message} (${v.rule}, WCAG ${v.wcag})`);
@@ -267,9 +286,15 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
     // Names this app doesn't define fall through, so a `server.proxy` entry for
     // a separate @blazefw/server keeps working.
     configureServer(server) {
+      type Middleware = (req: IncomingMessage, res: ServerResponse, next: () => void) => void;
+      let checkHost: Middleware = (_req, _res, next) => next();
       server.middlewares.use(async (req, res, next) => {
         const endpoint = endpoints.get(endpointName(req.url) ?? "");
         if (!endpoint) return next();
+        // Vite refuses unknown hosts, but only after the plugins have had their turn.
+        let allowed = false;
+        checkHost(req, res, () => { allowed = true; });
+        if (!allowed) return;
         const { file, fn } = endpoint;
         try {
           if (req.method !== "POST") {
@@ -316,12 +341,19 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
           }
         } catch (cause) {
           // The terminal gets the details; the browser doesn't, as in production.
-          const err = cause instanceof Error ? cause : new Error(String(cause));
+          const err = cause instanceof Error ? cause : new Error(inspect(cause));
           server.ssrFixStacktrace(err);
           server.config.logger.error(`[blazefw] ${fn.name}() threw\n${err.stack ?? err.message}`);
           sendJson(res, 500, { error: { message: "Internal server error", fn: fn.name } });
         }
       });
+      // By now Vite has added its own.
+      return () => {
+        const host = server.middlewares.stack.find(
+          (layer) => typeof layer.handle === "function" && layer.handle.name === "viteHostCheckMiddleware",
+        );
+        if (host) checkHost = host.handle as Middleware;
+      };
     },
 
     // The last look at what visitors get. A warning, because some keys are meant
@@ -348,13 +380,23 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
 
     writeBundle() {
       if (isBuild && !isSSRBuild) {
-        writeEndpoints(config.cacheDir, config.root, endpoints.values());
+        const own = [...this.getModuleIds()].filter((id) => !IN_NODE_MODULES.test(id) && existsSync(id));
+        writeEndpoints(config.cacheDir, config.root, endpoints.values(), own);
       }
     },
 
     // A static build has nothing to answer these calls. Say so while someone
     // is looking, not when a visitor presses the button.
     closeBundle() {
+      const whole = [...browserFunctions].filter(([, names]) => names.length > 0);
+      if (whole.length > 0 && isBuild && !isSSRBuild) {
+        const list = whole.map(([file, names]) => `${names.join(", ")} (${relative(config.root, file)})`);
+        console.warn(
+          `[blazefw] these exported functions run in the browser, and everything in them is public: ` +
+            `${list.join("; ")}. They use nothing that only a server has. To keep one on the server, ` +
+            `read a value it needs from process.env or from a *.server.ts file.`,
+        );
+      }
       if (endpoints.size > 0 && isBuild && !isSSRBuild) {
         console.warn(
           `[blazefw] this build calls ${endpoints.size} server function(s): ` +
@@ -367,6 +409,8 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
     configResolved(resolved) {
       config = resolved;
       isBuild = config.command === "build";
+      // Vite reads these files for import.meta.env only.
+      if (!isBuild && !process.env.VITEST) loadEnvFiles(config.envDir, config.mode);
       isSSRBuild = Boolean(config.build.ssr);
       rendersOnServer =
         config.appType === "custom" || (isSSRBuild && !isServerBuild) || Boolean(process.env.VITEST);
@@ -385,6 +429,11 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
     handleHotUpdate({ file, modules, server }) {
       if (pattern.test(file)) {
         cache.delete(file);
+        // Files that call it are checked against what it exports.
+        for (const [user, helpers] of helpersOf) {
+          if (!helpers.includes(file)) continue;
+          for (const m of server.moduleGraph.getModulesByFile(user) ?? []) server.moduleGraph.invalidateModule(m);
+        }
         server.ws.send({ type: "full-reload" });
         // Nothing for Vite to update as well: the page is on its way out, and
         // cutting off those requests fills its console with errors.

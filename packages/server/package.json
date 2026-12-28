@@ -1,6 +1,6 @@
 {
   "name": "@blazefw/server",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "description": "BlazeFW HTTP server — answers compiler-generated RPC calls (Hono on Node)",
   "main": "./dist/index.js",

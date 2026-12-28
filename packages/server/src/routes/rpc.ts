@@ -1,8 +1,10 @@
+import { inspect } from "node:util";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import type { RequestIdEnv } from "../middleware/request-id.js";
 import { isRefused, type BlazeServer } from "../access.js";
 import { byName, prepareArgs } from "../rpc/args.js";
+import { whileAnswering } from "../rpc/background.js";
 import { getServerFn } from "../rpc/registry.js";
 
 /**
@@ -65,23 +67,30 @@ export function rpc(server?: BlazeServer): Hono<RequestIdEnv> {
 
     // A throwing function is handled by the app-level error handler (structured 500).
     const run = async () => entry.fn(...prepared.values);
+    // Also remembers whose call this is, for what the function leaves running.
+    const answer = (work: () => Promise<unknown>) => whileAnswering(fnName, work);
     const headers = new Headers();
     try {
-      const result = server
-        ? await server.handle(
-            {
-              fn: fnName,
-              args: byName(entry.params, prepared.values, named),
-              request: c.req.raw,
-              headers,
-            },
-            run,
-          )
-        : await run();
+      const result = await answer(() =>
+        server
+          ? server.handle(
+              {
+                fn: fnName,
+                args: byName(entry.params, prepared.values, named),
+                request: c.req.raw,
+                headers,
+              },
+              run,
+            )
+          : run(),
+      );
       headers.forEach((value, name) => c.header(name, value, { append: true }));
       return c.json(result ?? null);
     } catch (cause) {
-      if (!isRefused(cause)) throw cause;
+      if (!isRefused(cause)) {
+        // `throw "text"` has no message or stack, and Hono wouldn't log it.
+        throw cause instanceof Error ? cause : new Error(`${fnName}() threw ${inspect(cause)}`);
+      }
       headers.forEach((value, name) => c.header(name, value, { append: true }));
       return c.json({ error: { message: cause.message, fn: fnName, requestId } }, cause.status);
     }

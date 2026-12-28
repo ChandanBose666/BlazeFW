@@ -1,6 +1,6 @@
 {
   "name": "@blazefw/compiler",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "BlazeFW Rust/WASM compiler — server/client slicer and accessibility scanner",
   "type": "module",
   "scripts": {

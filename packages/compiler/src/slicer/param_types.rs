@@ -24,6 +24,7 @@ pub(crate) struct LocalTypes<'a>(HashMap<&'a str, Local<'a>>);
 enum Local<'a> {
     Alias(&'a TsTypeAliasDecl),
     Interface(&'a TsInterfaceDecl),
+    Enum(&'a TsEnumDecl),
 }
 
 impl<'a> LocalTypes<'a> {
@@ -38,6 +39,7 @@ impl<'a> LocalTypes<'a> {
             match decl {
                 Decl::TsTypeAlias(a) => types.insert(a.id.sym.as_ref(), Local::Alias(a)),
                 Decl::TsInterface(i) => types.insert(i.id.sym.as_ref(), Local::Interface(i)),
+                Decl::TsEnum(e) => types.insert(e.id.sym.as_ref(), Local::Enum(e)),
                 _ => continue,
             };
         }
@@ -62,6 +64,36 @@ struct Reader<'a, 'b> {
     /// Names being read right now. A type that contains itself ends here.
     open: Vec<String>,
     unknown: Vec<String>,
+}
+
+fn number(n: f64) -> Value {
+    if n.fract() == 0.0 && n.abs() < 9e15 { json!(n as i64) } else { json!(n) }
+}
+
+fn optional(check: Value) -> Value {
+    if is_optional(&check) { check } else { json!({ "union": [check, "undefined"] }) }
+}
+
+fn is_optional(check: &Value) -> bool {
+    check.get("union").and_then(Value::as_array).is_some_and(|u| u.contains(&json!("undefined")))
+}
+
+fn required(check: Value) -> Value {
+    if !is_optional(&check) {
+        return check;
+    }
+    let mut options: Vec<Value> = check["union"].as_array().cloned().unwrap_or_default();
+    options.retain(|o| o != "undefined");
+    if options.len() == 1 { options.remove(0) } else { json!({ "union": options }) }
+}
+
+/// `"id" | "role"` as a list of names.
+fn literals(check: &Value) -> Option<Vec<String>> {
+    let one = |c: &Value| Some(c.get("literal")?.as_str()?.to_string());
+    match check.get("union").and_then(Value::as_array) {
+        Some(options) => options.iter().map(one).collect(),
+        None => one(check).map(|name| vec![name]),
+    }
 }
 
 impl Reader<'_, '_> {
@@ -106,6 +138,10 @@ impl Reader<'_, '_> {
                 let options: Vec<Value> = u.types.iter().map(|t| self.read(t)).collect();
                 json!({ "union": options })
             }
+            TsType::TsUnionOrIntersectionType(TsUnionOrIntersectionType::TsIntersectionType(i)) => {
+                let parts = i.types.iter().map(|t| self.read(t)).collect();
+                self.all_of(parts)
+            }
             TsType::TsTypeLit(l) => self.members(&l.members),
             TsType::TsTypeRef(r) => self.reference(r),
             _ => self.unknown("a type the compiler doesn't read"),
@@ -116,8 +152,11 @@ impl Reader<'_, '_> {
         let TsEntityName::Ident(name) = &r.type_name else {
             return self.unknown("a type from another module");
         };
-        let name = name.sym.as_ref();
-        let args: &[Box<TsType>] = r.type_params.as_ref().map_or(&[], |p| &p.params);
+        self.named(name.sym.as_ref(), r.type_params.as_deref())
+    }
+
+    fn named(&mut self, name: &str, args: Option<&TsTypeParamInstantiation>) -> Value {
+        let args: &[Box<TsType>] = args.map_or(&[], |p| &p.params);
         if let Some(local) = self.types.0.get(name).copied() {
             if self.open.iter().any(|n| n == name) {
                 return self.unknown(name);
@@ -125,9 +164,21 @@ impl Reader<'_, '_> {
             self.open.push(name.to_string());
             let check = match local {
                 Local::Alias(a) if a.type_params.is_none() => self.read(&a.type_ann),
-                Local::Interface(i) if i.type_params.is_none() && i.extends.is_empty() => {
-                    self.members(&i.body.body)
+                Local::Interface(i) if i.type_params.is_none() => {
+                    let mut parts: Vec<Value> = i
+                        .extends
+                        .iter()
+                        .map(|e| match e.expr.as_ref() {
+                            Expr::Ident(base) => {
+                                self.named(base.sym.as_ref(), e.type_args.as_deref())
+                            }
+                            _ => self.unknown("a type from another module"),
+                        })
+                        .collect();
+                    parts.push(self.members(&i.body.body));
+                    self.all_of(parts)
                 }
+                Local::Enum(e) => self.enumeration(e),
                 _ => self.unknown(name),
             };
             self.open.pop();
@@ -137,8 +188,77 @@ impl Reader<'_, '_> {
             ("Array" | "ReadonlyArray", [item]) => json!({ "array": self.read(item) }),
             ("Readonly", [inner]) => self.read(inner),
             ("Record", [_, value]) => json!({ "record": self.read(value) }),
+            ("Partial" | "Required", [inner]) => {
+                let inner = self.read(inner);
+                self.change_fields(name, inner, |_, check| {
+                    Some(if name == "Partial" { optional(check) } else { required(check) })
+                })
+            }
+            ("Pick" | "Omit", [inner, keys]) => {
+                let inner = self.read(inner);
+                let Some(keys) = literals(&self.read(keys)) else { return self.unknown(name) };
+                self.change_fields(name, inner, |key, check| {
+                    (keys.iter().any(|k| k == key) == (name == "Pick")).then_some(check)
+                })
+            }
             _ => self.unknown(name),
         }
+    }
+
+    /// An object type with some of its fields changed or left out.
+    fn change_fields(
+        &mut self,
+        name: &str,
+        check: Value,
+        change: impl Fn(&str, Value) -> Option<Value>,
+    ) -> Value {
+        let Value::Object(mut outer) = check else {
+            // `Partial<Order>`, with `Order` already on the list.
+            return if check == json!("any") { check } else { self.unknown(name) };
+        };
+        let Some(Value::Object(fields)) = outer.remove("object") else {
+            return self.unknown(name);
+        };
+        let fields: Map<String, Value> = fields
+            .into_iter()
+            .filter_map(|(key, check)| change(&key, check).map(|c| (key, c)))
+            .collect();
+        json!({ "object": fields })
+    }
+
+    /// `A & B`, and an interface with what it extends.
+    fn all_of(&mut self, mut parts: Vec<Value>) -> Value {
+        if parts.len() == 1 {
+            return parts.remove(0);
+        }
+        let mut all = Map::new();
+        for part in parts {
+            let Some(fields) = part.get("object").and_then(Value::as_object) else {
+                return if part == json!("any") { part } else { self.unknown("a type made with &") };
+            };
+            for (key, check) in fields {
+                // The later one is the narrower one, or TypeScript would complain.
+                all.insert(key.clone(), check.clone());
+            }
+        }
+        json!({ "object": all })
+    }
+
+    fn enumeration(&mut self, e: &TsEnumDecl) -> Value {
+        let mut next = Some(0.0);
+        let mut options = vec![];
+        for m in &e.members {
+            let value = match m.init.as_deref() {
+                None => next.map(number),
+                Some(Expr::Lit(Lit::Str(s))) => Some(json!(str_value(s))),
+                Some(Expr::Lit(Lit::Num(n))) => Some(number(n.value)),
+                Some(_) => None,
+            };
+            let Some(value) = value else { return self.unknown(e.id.sym.as_ref()) };
+            next = value.as_f64().map(|v| v + 1.0);
+            options.push(json!({ "literal": value }));
+        }
+        json!({ "union": options })
     }
 
     fn members(&mut self, members: &[TsTypeElement]) -> Value {

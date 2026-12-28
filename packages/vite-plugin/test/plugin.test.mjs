@@ -4,10 +4,11 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { request } from "node:http";
 import { dirname, join } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { build, createServer } from "vite";
+import { build, createLogger, createServer } from "vite";
 import { blazefw } from "../dist/index.js";
 import { SERVER_MODULES, isServerModule } from "../dist/server-modules.js";
 
@@ -438,7 +439,7 @@ test("vite build --ssr builds a server for the functions the site calls", async 
   process.env.DB_URL = "db:";
   await import(pathToFileURL(join(config.root, "dist-server", "server.mjs")).href);
   const { calls, options } = globalThis.__started;
-  assert.deepEqual(options, { demo: false, site: join(config.root, "dist") });
+  assert.deepEqual(options, { demo: false, site: join(config.root, "dist"), base: "/" });
   const [name, fn, params] = calls.find(([n]) => n === "getUser");
   assert.deepEqual([name, params.map((p) => p.name)], ["getUser", ["id", "limit"]]);
   assert.deepEqual(await fn("7"), { id: "7", limit: 5, row: "db:/7" });
@@ -719,4 +720,150 @@ test("the build warns about strings that look like secrets", async () => {
     "main.tsx": `console.log("https://user@host/x", "https://a.b/c:d@e", "pk_live_0123456789abcdef", "sk-learn-is-a-package-name", \`https://\${location.host}:80/@x\`);`,
   }, extra);
   assert.deepEqual(warnings, []);
+});
+
+// --- checks and keys in the browser half ------------------------------------
+
+const ADMIN = {
+  "main.tsx": `import { adminClose } from "./admin.blazefw";\nconsole.log(adminClose);`,
+  "accounts.blazefw.ts": `export async function me() { return { role: process.env.ROLE }; }
+export async function closeAccount(id: number) { return process.env.DB + id; }`,
+  "admin.blazefw.ts": `import { me, closeAccount } from "./accounts.blazefw";
+export async function adminClose(id: number) {
+  const user = await me();
+  if (user.role !== "admin") throw new Error("Admins only");
+  return closeAccount(id);
+}`,
+};
+const SKIPPED = /`adminClose` runs in the browser.*call `closeAccount` directly/s;
+
+test("a check that a visitor can skip stops the build, also across files", async () => {
+  await assert.rejects(bundle(ADMIN), SKIPPED);
+  const from = (path) => ADMIN["admin.blazefw.ts"].replace("./accounts.blazefw", path);
+  await assert.rejects(bundle({ ...ADMIN, "admin.blazefw.ts": from("./api"), "api/index.ts": `export * from "../accounts.blazefw";` }), SKIPPED);
+  await assert.rejects(
+    bundle({
+      ...ADMIN,
+      "admin.blazefw.ts": `import { requireAdmin } from "./guard";\nimport { closeAccount } from "./accounts.blazefw";
+export async function adminClose(id: number) { await requireAdmin(); return closeAccount(id); }`,
+      "guard.ts": `import { me } from "./accounts.blazefw";\nexport async function requireAdmin() { if ((await me()).role !== "admin") throw new Error("no"); }`,
+    }),
+    SKIPPED,
+  );
+});
+
+test("the same function is fine in an ordinary file, or with the check on the server", async () => {
+  const js = await bundle({ ...ADMIN, "main.tsx": ADMIN["main.tsx"].replace("./admin.blazefw", "./admin"), "admin.ts": ADMIN["admin.blazefw.ts"] });
+  assert.match(js, /Admins only/);
+  const onServer = await bundle({ ...ADMIN, "admin.blazefw.ts": ADMIN["admin.blazefw.ts"].replace("user.role !==", "process.env.LOCKED || user.role !==") });
+  assert.doesNotMatch(onServer, /Admins only|closeAccount/);
+
+  const said = [];
+  const logger = createLogger("warn");
+  logger.warn = logger.warnOnce = (m) => said.push(m);
+  const config = app({ "main.tsx": MAIN, "App.blazefw.tsx": `import { readFile } from "node:fs/promises";\nimport { rows } from "./db";
+export async function getUser(id: string) { return [await readFile(id), rows]; }\n${COMPONENT}`, "db.ts": `import { DatabaseSync } from "node:sqlite";\nexport const rows = [DatabaseSync];` });
+  await build({ ...config, customLogger: logger, build: { rollupOptions: { input: join(config.root, "main.tsx") } } });
+  assert.deepEqual(said.filter((m) => /externalized/.test(m)), []);
+});
+
+test("files that import each other in a circle are read once", async () => {
+  await assert.rejects(
+    bundle({
+      ...ADMIN,
+      "accounts.blazefw.ts": `import { helper } from "./shared";\nimport { adminClose } from "./admin.blazefw";\n${ADMIN["accounts.blazefw.ts"]}\nexport const x = () => [helper, adminClose];`,
+      "shared.ts": `import { me } from "./accounts.blazefw";\nimport { b } from "./b";\nexport const helper = () => [me, b];`,
+      "b.ts": `import { helper } from "./shared";\nexport const b = () => helper();`,
+    }),
+    SKIPPED,
+  );
+});
+
+/** What the build prints by itself, next to Rollup's warnings. */
+async function printed(work) {
+  const lines = [];
+  const warn = console.warn;
+  console.warn = (...a) => lines.push(a.join(" "));
+  try { await work(); } finally { console.warn = warn; }
+  return lines.join("\n");
+}
+
+test("the build names exported functions that go to the browser whole", async () => {
+  const files = {
+    "main.tsx": `import { refund } from "./pay.blazefw";\nimport { me } from "./accounts.blazefw";\nconsole.log(refund, me);`,
+    "accounts.blazefw.ts": ADMIN["accounts.blazefw.ts"],
+    "pay.blazefw.ts": `const KEY = "plain";\nexport async function refund(id: number) { return fetch("https://pay.test/" + id, { headers: { authorization: KEY } }); }`,
+  };
+  const out = await printed(() => bundle(files));
+  assert.match(out, /run in the browser.*: refund \(pay\.blazefw\.ts\)\. /);
+  delete files["pay.blazefw.ts"];
+  assert.doesNotMatch(await printed(() => bundle({ ...files, "main.tsx": `import { me } from "./accounts.blazefw";\nconsole.log(me);` })), /run in the browser/);
+});
+
+test("the server build notices what changed since the browser build", async () => {
+  const config = app({ ...FAKE_SERVER, ...SERVED });
+  const ssr = async () => {
+    const warnings = [];
+    await build({ ...config, plugins: [blazefw({ sync: false })], build: { ssr: true, rollupOptions: { onwarn: (w) => warnings.push(w.message) } } });
+    return warnings.join("\n");
+  };
+  await build(config);
+  assert.doesNotMatch(await ssr(), /changed since/);
+  writeFileSync(join(config.root, "db.ts"), SERVED["db.ts"] + "\n// edited");
+  assert.doesNotMatch(await ssr(), /changed since/, "the site doesn't have this file");
+  writeFileSync(join(config.root, "main.tsx"), MAIN + "\n// edited");
+  assert.match(await ssr(), /changed since the last `vite build`: main\.tsx\./);
+  const file = join(config.root, "App.blazefw.tsx");
+  writeFileSync(file, SERVED["App.blazefw.tsx"] + "\nexport async function brandNew() { return process.env.X; }");
+  await assert.rejects(ssr(), /brandNew in .*App\.blazefw\.tsx changed since.*Run `vite build` first/s);
+  writeFileSync(file, SERVED["App.blazefw.tsx"].replace("id: string", "id: number"));
+  await assert.rejects(ssr(), /getUser in .* changed since/s);
+  await build(config);
+  await ssr();
+});
+
+test("the built server is told Vite's base", async () => {
+  const config = app({ ...FAKE_SERVER, ...SERVED });
+  await build({ ...config, base: "/app/" });
+  await build({ ...config, base: "/app/", plugins: [blazefw({ sync: false })], build: { ssr: true } });
+  await import(pathToFileURL(join(config.root, "dist-server", "server.mjs")).href);
+  assert.equal(globalThis.__started.options.base, "/app/");
+});
+
+test("dev: .env reaches server functions, unknown hosts don't, and an odd throw is logged", async () => {
+  const errors = [];
+  const config = app({
+    "index.html": `<script type="module" src="/main.tsx"></script>`,
+    "main.tsx": MAIN,
+    ".env": "FROM_ENV_FILE=file\nALREADY_SET=file\n",
+    ".env.local": "FROM_ENV_FILE='local file'\n",
+    "App.blazefw.tsx": `export async function getUser() { return [process.env.FROM_ENV_FILE, process.env.ALREADY_SET]; }
+export async function odd() { throw { code: process.env.ALREADY_SET }; }
+${COMPONENT}`,
+  });
+  process.env.ALREADY_SET = "shell";
+  const dev = await createServer({ ...config, customLogger: { info() {}, warn() {}, warnOnce() {}, error: (m) => errors.push(m), clearScreen() {}, hasErrorLogged: () => false, hasWarned: false }, server: { port: 0, host: "127.0.0.1", ws: false }, optimizeDeps: { noDiscovery: true } });
+  await dev.listen();
+  try {
+    const { port } = dev.httpServer.address();
+    await (await fetch(`http://127.0.0.1:${port}/App.blazefw.tsx`)).text();
+    const call = (fn, host = `127.0.0.1:${port}`) => new Promise((resolve, reject) => {
+      const req = request({ port, host: "127.0.0.1", method: "POST", path: `/api/__blazefw/${fn}`, headers: { host, "content-type": "application/json" } }, async (res) => {
+        let text = "";
+        for await (const chunk of res) text += chunk;
+        resolve([res.statusCode, text]);
+      });
+      req.on("error", reject).end("{}");
+    });
+    assert.deepEqual(await call("getUser"), [200, `["local file","shell"]`]);
+    const [status, body] = await call("getUser", "evil.test");
+    assert.equal(status, 403);
+    assert.doesNotMatch(body, /local file/);
+    assert.equal((await call("odd"))[0], 500);
+    assert.match(errors.join("\n"), /odd\(\) threw[^]*code: 'shell'/);
+  } finally {
+    await dev.close();
+    delete process.env.ALREADY_SET;
+    delete process.env.FROM_ENV_FILE;
+  }
 });

@@ -17,17 +17,12 @@ How to publish the `@blazefw/*` packages (and `create-blazefw`) to npm.
 
 | Package | npm now | this release | why it changed |
 |---|---|---|---|
-| `@blazefw/sync-server` | 0.1.5 | **0.2.0** | says who may use a document; doesn't start without an answer. `host` and `store` work, and there are limits |
-| `@blazefw/core` | 0.2.0 | **0.2.1** | `useSync` keeps documents apart, keeps early writes and has a `status` |
-| `create-blazefw` | 0.2.0 | **0.2.2** | the starter has a server function, builds its server and has a `start` script; its sync server serves the starter's own document only |
+| `@blazefw/compiler` | 0.2.0 | **0.3.0** | stops at checks that a visitor can skip, names what goes to the browser whole, reads more types |
+| `@blazefw/vite-plugin` | 0.2.0 | **0.3.0** | the same, across files; `.env` in dev; notices an outdated server build; `base` |
+| `@blazefw/server` | 0.2.0 | **0.2.1** | goes on after a promise nobody awaited; `base`, compression, logs every kind of throw |
+| `create-blazefw` | 0.2.2 | **0.2.3** | asks for the new versions of the others; its README says where secrets go |
 
-Publish all three together: the starter asks for the new versions of the other two.
-
-Afterwards, point people on the old sync server to the new one:
-
-```bash
-npm deprecate "@blazefw/sync-server@0.1.x" "Security fixes in 0.2.0. Please upgrade."
-```
+Publish them together: the starter asks for the new versions of the others.
 
 Don't publish `@blazefw/crdt` from a checkout without a WASM build: it has no
 `prepack`, so that would publish its stub.
@@ -97,16 +92,17 @@ pnpm dev
 Once for each package in the table:
 
 ```bash
-npm dist-tag add "@blazefw/sync-server@0.2.0" latest
-npm dist-tag add "@blazefw/core@0.2.1" latest
-npm dist-tag add create-blazefw@0.2.2 latest
+npm dist-tag add "@blazefw/compiler@0.3.0" latest
+npm dist-tag add "@blazefw/vite-plugin@0.3.0" latest
+npm dist-tag add "@blazefw/server@0.2.1" latest
+npm dist-tag add create-blazefw@0.2.3 latest
 ```
 
 ### 6. Tag
 
 ```bash
-git tag -a sync-server-v0.2.0 -m "Release sync-server 0.2.0, core 0.2.1, create-blazefw 0.2.2"
-git push origin sync-server-v0.2.0
+git tag -a v0.3.0 -m "Release v0.3.0"
+git push origin v0.3.0
 ```
 
 ### 7. Move the demo to it

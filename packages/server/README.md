@@ -87,7 +87,18 @@ answers the calls and serves `dist/`, with `index.html` for client-side routes.
 It reads `PORT` (default 3000). `server.mjs` is the name when `package.json`
 doesn't say `"type": "module"`.
 
-- Run both builds: the second uses a list that the first writes.
+- Run both builds: the second uses a list that the first writes. It says what
+  changed in between, and stops when a function on the list has.
+- `.env` isn't read by itself. Use `node --env-file=.env dist-server/server.js`.
+  The server names what the file sets and the process didn't get.
+- With Vite's `base: "/app/"` the site is at `/app/`, and also at `/` for a proxy
+  that takes the prefix off.
+- Files go out compressed. Answers to calls don't, so that their size gives
+  nothing away. Security headers other than `X-Content-Type-Options` are up to you
+  or your proxy.
+- When a function leaves a promise that fails, such as `audit(x)` without `await`,
+  the server logs it with the function's name and goes on. An error thrown in a
+  timer still ends the process, so run it under something that restarts it.
 - Packages stay external, so `node_modules` has to be there at run time.
 - **Every exported server function in a `.blazefw` file the site loads has a
   public address.** The build says so when nothing decides who may call them.

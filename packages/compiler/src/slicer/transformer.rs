@@ -47,6 +47,10 @@ pub struct SliceResult {
     pub rpc: Vec<RpcFunction>,
     /// Accessibility problems found in the file's JSX.
     pub violations: Vec<AccessibilityViolation>,
+    /// Exported names that lead to a server function.
+    pub calls: Vec<String>,
+    /// Exported async functions that run in the browser, with all their text.
+    pub browser_functions: Vec<String>,
 }
 
 /// One endpoint: `POST /api/__blazefw/<name>` with a JSON object of named args.
@@ -77,6 +81,8 @@ impl SliceResult {
             "functions_js": self.functions_js,
             "rpc": self.rpc,
             "violations": self.violations,
+            "calls": self.calls,
+            "browser_functions": self.browser_functions,
         })
     }
 
@@ -640,7 +646,15 @@ impl Transformer {
         let server_js = server_half(&build_server_module(&module, &classifier.items));
         let functions_js = server_half(&build_functions_module(&module, &classifier.items));
 
-        Ok(SliceResult { server_js, client_js, functions_js, rpc, violations: a11y.violations })
+        Ok(SliceResult {
+            server_js,
+            client_js,
+            functions_js,
+            rpc,
+            violations: a11y.violations,
+            calls: classifier.server_calls(&module, &known),
+            browser_functions: classifier.browser_functions(),
+        })
     }
 }
 
