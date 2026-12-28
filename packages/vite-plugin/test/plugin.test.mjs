@@ -70,6 +70,27 @@ before(async () => {
   await (await fetch(`${base}/Api.blazefw.tsx`)).text();
 });
 
+test("an edited .blazefw file reloads the page once, with the new code", async () => {
+  const config = app({ "Page.blazefw.tsx": 'export const word = "before";', "main.tsx": 'import { word } from "./Page.blazefw";\nconsole.log(word);' });
+  const dev = await createServer({ ...config, css: { postcss: {} }, server: { port: 0, host: "127.0.0.1" } });
+  try {
+    await dev.listen();
+    const read = async (file) => (await fetch(`http://127.0.0.1:${dev.httpServer.address().port}/${file}`)).text();
+    await read("main.tsx");
+    assert.match(await read("Page.blazefw.tsx"), /before/);
+    const sent = [];
+    const send = dev.ws.send;
+    dev.ws.send = (...args) => { sent.push(args[0].type); send.apply(dev.ws, args); };
+    writeFileSync(join(config.root, "Page.blazefw.tsx"), 'export const word = "after";');
+    for (let i = 0; i < 100 && sent.length === 0; i++) await new Promise((r) => setTimeout(r, 50));
+    await new Promise((r) => setTimeout(r, 300));
+    assert.deepEqual(sent, ["full-reload"]);
+    assert.match(await read("Page.blazefw.tsx"), /after/);
+  } finally {
+    await dev.close();
+  }
+});
+
 test("vite dev serves the sync engine's WASM file", async () => {
   // Laid out like the npm packages: core loads crdt, crdt loads the file next to it.
   const config = app({

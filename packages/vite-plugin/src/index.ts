@@ -337,7 +337,9 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
       if (pattern.test(file)) {
         cache.delete(file);
         server.ws.send({ type: "full-reload" });
-        return;
+        // Nothing for Vite to update as well: the page is on its way out, and
+        // cutting off those requests fills its console with errors.
+        return [];
       }
       // Vite only refreshes the import URLs of files that use a changed helper.
       // Naming those files here makes it split them again.
