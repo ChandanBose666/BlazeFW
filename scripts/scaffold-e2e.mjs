@@ -25,7 +25,8 @@
  * Run locally from the repo root:  node scripts/scaffold-e2e.mjs
  * (Phase 3 is skipped automatically if `wasm-pack` / `pnpm` isn't on PATH.)
  */
-import { execSync, spawn } from 'node:child_process';
+import { execSync, spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdtempSync, rmSync, readdirSync, readFileSync, writeFileSync, existsSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative, dirname } from 'node:path';
@@ -51,7 +52,10 @@ async function checkSplit(dir) {
   if (!js.includes('/api/__blazefw/serverUptime')) return fail('the browser files have no call to serverUptime');
   if (js.includes('process.uptime')) return fail('serverUptime reached the browser files');
   const port = 3917;
-  const server = spawn('pnpm', ['run', 'start'], { cwd: dir, env: { ...process.env, PORT: String(port) }, detached: true, stdio: 'ignore' });
+  // On Windows pnpm is a .cmd file, which only a shell can start.
+  const windows = process.platform === 'win32';
+  const server = spawn('pnpm', ['run', 'start'], { cwd: dir, env: { ...process.env, PORT: String(port) }, detached: !windows, shell: windows, stdio: 'ignore' });
+  const gone = once(server, 'exit');
   try {
     for (let i = 0; i < 50; i++) {
       await new Promise((r) => setTimeout(r, 200));
@@ -67,8 +71,11 @@ async function checkSplit(dir) {
     }
     fail('`pnpm start` did not answer');
   } finally {
-    // pnpm starts node as its child: stop the group.
-    try { process.kill(-server.pid, 'SIGTERM'); } catch { server.kill(); }
+    // pnpm starts node as its child: stop both, and wait, because Windows
+    // doesn't delete the folder of a running process.
+    if (windows) spawnSync('taskkill', ['/pid', String(server.pid), '/T', '/F']);
+    else try { process.kill(-server.pid, 'SIGTERM'); } catch { server.kill(); }
+    await gone;
   }
 }
 
