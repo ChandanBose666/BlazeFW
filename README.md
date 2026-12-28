@@ -135,8 +135,17 @@ export async function myOrders(limit: number) {
 
 `limit` is checked too. The compiler turns the parameter types into checks that
 run on the server: a call with the wrong type gets a 400, and properties the type
-doesn't have are dropped. Types imported from other files can't be read; the
-server build lists the arguments it doesn't check.
+doesn't have are dropped. It reads types written in the same file, with
+`Partial`, `Required`, `Pick`, `Omit`, `Record`, `extends`, `&` and enums. Types
+imported from other files, generics and `Date` can't be read; the server build
+lists the arguments it doesn't check.
+
+Arguments and answers travel as JSON, whatever TypeScript says: a `Date` arrives as
+a string, a `Map` or `Set` as `{}`, `undefined` and `NaN` as `null`, and a `bigint`
+fails.
+
+`vite dev` puts `.env` into `process.env` for server functions. A built server gets
+its variables from where it runs: `node --env-file=.env dist-server/server.js`.
 
 ### Classification System
 
@@ -172,7 +181,19 @@ compiler which names lead to server code.
 - an ordinary file that the browser needs and that also uses a server package or
   reads `process.env`. Move the browser half to a file of its own. Variables that
   your Vite config replaces with `define` are fine
+- a check that a visitor can skip. An exported function that only calls server
+  functions runs in the browser, so this protects nothing:
 
+  ```ts
+  export async function adminClose(id: number) {
+    const user = await me();
+    if (user.role !== 'admin') throw new Error('Admins only');
+    return closeAccount(id);      // anyone can call this one directly
+  }
+  ```
+
+  Put the check inside `closeAccount`, or in `before`. When it isn't a check but
+  part of how the page works, move the function to an ordinary file
 - a server function that isn't `async` and doesn't say it returns a `Promise`. The
   browser always gets a promise, and TypeScript would say otherwise
 
@@ -185,11 +206,13 @@ compiler which names lead to server code.
   strings with a telling format, such as `sk_live_...` or a database address with
   a password, but it can't know every format
 - a function that needs no server resource but should not be public, such as a
-  pricing rule. It counts as shared code and is sent to the browser
+  pricing rule, or a call to a payment service with `fetch`. It counts as shared
+  code and is sent to the browser. `vite build` lists these functions by name
 - an exported function that only calls another exported server function. Both
   sides can run it, so its text is sent to the browser: with an exported
   `query(sql)`, the SQL in `getUser` is public, and so is `query` itself. Don't
   export helpers like that one
+- what a function returns. A whole database row takes the password hash along
 
 ### Server Triggers (detected by `SecretScanner`)
 
@@ -981,9 +1004,9 @@ pnpm dev
 **Run tests for individual packages:**
 
 ```bash
-cd packages/compiler  && cargo test   # Rust slicer + a11y scanner  (93 tests)
-cd packages/vite-plugin && pnpm test  # Vite plugin                 (45 tests)
-cd packages/server    && pnpm test    # HTTP server                 (37 tests)
+cd packages/compiler  && cargo test   # Rust slicer + a11y scanner  (100 tests)
+cd packages/vite-plugin && pnpm test  # Vite plugin                 (52 tests)
+cd packages/server    && pnpm test    # HTTP server                 (44 tests)
 cd packages/crdt      && cargo test   # CRDT WASM bridge            (12 tests)
 cd packages/web       && pnpm test    # Web renderer                (37 tests)
 cd packages/email     && pnpm test    # Email renderer              (52 tests)
