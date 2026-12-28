@@ -67,7 +67,6 @@ try {
   const { notes } = scaffold({
     destDir: dest,
     projectName: 'scaffold-e2e-app',
-    renderer: 'web',
     features: ['sync', 'sidecar', 'inspector', 'snapshot', 'a11y'],
   });
 

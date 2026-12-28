@@ -10,7 +10,7 @@
  * uses Node's built-in `node:test` runner.
  */
 import { strict as assert } from 'node:assert';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -24,12 +24,10 @@ after(() => {
   rmSync(ROOT, { recursive: true, force: true });
 });
 
-type Renderer = 'web' | 'native' | 'email';
-
-function run(features: FeatureId[], renderer: Renderer = 'web') {
+function run(features: FeatureId[]) {
   const destDir = join(ROOT, `proj-${counter++}`);
   mkdirSync(destDir, { recursive: true });
-  scaffold({ destDir, projectName: 'demo-app', renderer, features });
+  scaffold({ destDir, projectName: 'demo-app', features });
   const read = (rel: string) => readFileSync(join(destDir, rel), 'utf8');
   return {
     destDir,
@@ -90,10 +88,19 @@ describe('scaffold — package.json', () => {
     assert.ok(pkg.dependencies['react-dom'], 'missing react-dom');
   });
 
-  it('picks the renderer package matching the chosen renderer', () => {
-    assert.ok(run([], 'web').pkg.dependencies['@blazefw/web']);
-    assert.ok(run([], 'native').pkg.dependencies['@blazefw/native']);
-    assert.ok(run([], 'email').pkg.dependencies['@blazefw/email']);
+  it('installs every @blazefw package its files import', () => {
+    const { pkg, destDir } = run(['sync', 'sidecar', 'inspector', 'snapshot', 'a11y']);
+    const imported = readdirSync(join(destDir, 'src'), { recursive: true, encoding: 'utf8' })
+      .filter((f) => /\.[jt]sx?$/.test(f))
+      .flatMap((f) => [...readFileSync(join(destDir, 'src', f), 'utf8').matchAll(/from ['"](@blazefw\/[\w-]+)/g)])
+      .map((m) => m[1]!);
+    assert.ok(imported.includes('@blazefw/web'));
+    for (const name of imported) assert.ok({ ...pkg.dependencies, ...pkg.devDependencies }[name], `${name} is imported but not installed`);
+  });
+
+  it('does not offer renderers that have no template', () => {
+    const cli = readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8');
+    assert.doesNotMatch(cli, /native|email/i);
   });
 
   it('merges feature dependencies and files', () => {

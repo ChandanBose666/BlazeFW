@@ -1,6 +1,6 @@
 # create-blazefw
 
-Official scaffolding CLI for BlazeFW. Sets up a new project interactively — picking your renderer target and which pillars to include — so you only install the packages you actually need.
+Official scaffolding CLI for BlazeFW. Sets up a new project interactively — picking which pillars to include — so you only install the packages you actually need.
 
 ## Usage
 
@@ -53,7 +53,7 @@ Depending on your choices, `create-blazefw` generates:
 my-app/
 ├── src/
 │   ├── main.tsx              — Vite entry point with injectTheme()
-│   ├── App.tsx               — starter app using your chosen renderer
+│   ├── App.tsx               — starter app
 │   └── components/
 │       └── Dashboard.blazefw.tsx  — example .blazefw.tsx component
 ├── vite.config.ts            — wired to @blazefw/vite-plugin
@@ -100,11 +100,6 @@ The `add` command:
 ```bash
 # Skip interactive prompts — use defaults
 npx create-blazefw my-app --default
-
-# Specify renderer upfront
-npx create-blazefw my-app --renderer web
-npx create-blazefw my-app --renderer native
-npx create-blazefw my-app --renderer email
 
 # Use a specific package manager
 npx create-blazefw my-app --pm npm

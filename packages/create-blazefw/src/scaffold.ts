@@ -16,7 +16,6 @@ import {
 export interface ScaffoldOptions {
   destDir: string;
   projectName: string;
-  renderer: 'web' | 'native' | 'email';
   features: FeatureId[];
 }
 
@@ -61,17 +60,17 @@ export function mergePackageJson(
 // ─── Main scaffold ────────────────────────────────────────────────────────────
 
 export function scaffold(opts: ScaffoldOptions): ScaffoldResult {
-  const { destDir, projectName, renderer, features } = opts;
+  const { destDir, projectName, features } = opts;
   const notes: string[] = [];
 
   // ── Base files ─────────────────────────────────────────────────────────────
-  let pkg = JSON.parse(packageJson({ projectName, renderer, features })) as Record<string, unknown>;
+  let pkg = JSON.parse(packageJson({ projectName, features })) as Record<string, unknown>;
 
   write(destDir, 'vite.config.ts',          viteConfig(features));
   write(destDir, 'tsconfig.json',           tsConfig());
   write(destDir, 'index.html',              indexHtml(projectName));
   write(destDir, 'src/main.tsx',            mainTsx());
-  write(destDir, 'src/App.blazefw.tsx',    appComponent({ projectName, renderer, features }));
+  write(destDir, 'src/App.blazefw.tsx',    appComponent({ projectName, features }));
   write(destDir, '.gitignore',              gitIgnore());
 
   // ── Feature files + dep merges ─────────────────────────────────────────────

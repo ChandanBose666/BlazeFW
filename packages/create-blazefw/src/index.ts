@@ -55,18 +55,6 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  // ── Renderer ───────────────────────────────────────────────────────────────
-  const renderer = abortOnCancel(
-    await select<'web' | 'native' | 'email'>({
-      message: 'Which renderer do you need?',
-      options: [
-        { value: 'web',    label: 'Web (React)',            hint: 'Renders to HTML with inline styles — for browsers' },
-        { value: 'native', label: 'Native (React Native)',  hint: 'Renders to RN View/Text/Pressable — for iOS & Android' },
-        { value: 'email',  label: 'Email (HTML strings)',   hint: 'Renders MSO-safe HTML strings — for transactional email' },
-      ],
-    }),
-  );
-
   // ── Feature pillars ────────────────────────────────────────────────────────
   const features = abortOnCancel(
     await multiselect<FeatureId>({
@@ -94,7 +82,7 @@ async function main(): Promise<void> {
   const s = spinner();
 
   s.start('Scaffolding project files…');
-  const { notes } = scaffold({ destDir, projectName, renderer, features });
+  const { notes } = scaffold({ destDir, projectName, features });
   s.stop('Project files created.');
 
   // ── Install ────────────────────────────────────────────────────────────────

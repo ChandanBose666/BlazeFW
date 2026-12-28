@@ -777,7 +777,7 @@ The CLI injects axe-core into a JSDOM sandbox — no browser required. The WCAG 
 
 ## create-blazefw CLI
 
-`create-blazefw` is the official scaffolding CLI for BlazeFW. It sets up a new project interactively — picking your renderer and pillars — so you only install the packages you actually need.
+`create-blazefw` is the official scaffolding CLI for BlazeFW. It sets up a new project interactively — picking your pillars — so you only install the packages you actually need.
 
 > All `@blazefw` packages are live on npm. Run `npx create-blazefw` to scaffold a new project instantly.
 
@@ -792,11 +792,6 @@ npx create-blazefw my-app
 │
 ◇  What is your project named?
 │  my-app
-│
-◇  Which renderer do you need?
-│  ● Web (React)          — renders to HTML with inline styles
-│  ○ Native (React Native) — renders to RN View/Text/Pressable
-│  ○ Email (HTML strings)  — renders MSO-safe email HTML
 │
 ◇  Which pillars do you want to include?  (space to select)
 │  ◼ Zero-Fetch Sync      @blazefw/core + CRDT + WebSocket sync server
@@ -828,6 +823,9 @@ npx create-blazefw my-app
 > `.blazefw.tsx` files are sliced by `@blazefw/compiler` — a WASM build ships with
 > the package, so this works with **zero Rust setup**. Installing [Rust](https://rustup.rs)
 > just makes the slicer run a bit faster (the native binary is preferred when present).
+
+The project renders for the web. `@blazefw/native` and `@blazefw/email` have no
+template yet; add them to a project by hand.
 
 The generated project includes:
 
@@ -921,7 +919,7 @@ cd my-app
 pnpm dev
 ```
 
-That's it. The CLI prompts you for a renderer and which pillars to include, installs only what you need, and opens a working Dashboard. See [create-blazefw CLI](#create-blazefw-cli) for the full walkthrough.
+That's it. The CLI prompts you for the pillars to include, installs only what you need, and opens a working Dashboard. See [create-blazefw CLI](#create-blazefw-cli) for the full walkthrough.
 
 ---
 
@@ -960,7 +958,7 @@ cd packages/sidecar   && pnpm test    # Sidecar Worker              (49 tests)
 cd packages/inspector && pnpm test    # BlazeFW Inspector           (59 tests)
 cd packages/snapshot  && pnpm test    # Snapshot Boundary           (39 tests)
 cd packages/a11y      && pnpm test    # Accessibility Layer         (124 tests)
-cd packages/create-blazefw && pnpm test  # Scaffolder                (14 tests)
+cd packages/create-blazefw && pnpm test  # Scaffolder                (15 tests)
 ```
 
 > **Windows note:** `cargo` is not on Git Bash's PATH by default. Either run Rust commands in Windows CMD, or add `export PATH="/c/Users/$USER/.cargo/bin:$PATH"` to your `~/.bashrc`.

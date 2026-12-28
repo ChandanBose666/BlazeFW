@@ -4,23 +4,13 @@ import type { FeatureId } from '../features.js';
 
 export interface BaseTemplateOptions {
   projectName: string;
-  renderer: 'web' | 'native' | 'email';
   features: FeatureId[];
 }
-
-// ─── Renderer package map ─────────────────────────────────────────────────────
-
-const RENDERER_PKG: Record<string, string> = {
-  web: '@blazefw/web',
-  native: '@blazefw/native',
-  email: '@blazefw/email',
-};
 
 // ─── package.json ─────────────────────────────────────────────────────────────
 
 export function packageJson(opts: BaseTemplateOptions): string {
-  const { projectName, renderer } = opts;
-  const rendererPkg = RENDERER_PKG[renderer];
+  const { projectName } = opts;
 
   return JSON.stringify(
     {
@@ -35,7 +25,7 @@ export function packageJson(opts: BaseTemplateOptions): string {
       },
       dependencies: {
         '@blazefw/primitives': '^0.1.0',
-        [rendererPkg]: '^0.1.0',
+        '@blazefw/web': '^0.1.0',
         react: '^18.3.1',
         'react-dom': '^18.3.1',
       },
