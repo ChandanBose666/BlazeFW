@@ -1,6 +1,6 @@
 {
   "name": "@blazefw/core",
-  "version": "0.1.5",
+  "version": "0.2.0",
   "type": "module",
   "description": "Blazefw runtime core — Zero-Fetch Sync hooks and WebSocket transport",
   "main": "./dist/index.js",
@@ -11,8 +11,15 @@
       "types": "./dist/index.d.ts"
     }
   },
+  "files": [
+    "dist",
+    "src",
+    "!src/**/*.test.ts",
+    "!src/__tests__"
+  ],
   "scripts": {
     "build": "tsc",
+    "prepack": "tsc",
     "dev": "tsc --watch",
     "test": "node --experimental-vm-modules node_modules/jest/bin/jest.js --testPathPattern=src"
   },

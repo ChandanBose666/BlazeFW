@@ -1,6 +1,6 @@
 # create-blazefw
 
-Official scaffolding CLI for BlazeFW. Sets up a new project interactively — picking your renderer target and which pillars to include — so you only install the packages you actually need.
+Official scaffolding CLI for BlazeFW. Sets up a new project interactively — picking which pillars to include — so you only install the packages you actually need.
 
 ## Usage
 
@@ -53,7 +53,7 @@ Depending on your choices, `create-blazefw` generates:
 my-app/
 ├── src/
 │   ├── main.tsx              — Vite entry point with injectTheme()
-│   ├── App.tsx               — starter app using your chosen renderer
+│   ├── App.tsx               — starter app
 │   └── components/
 │       └── Dashboard.blazefw.tsx  — example .blazefw.tsx component
 ├── vite.config.ts            — wired to @blazefw/vite-plugin
@@ -82,12 +82,14 @@ my-app/
 
 ```bash
 # From your project root
-blazefw add sync        # adds @blazefw/core + @blazefw/crdt + sync server
-blazefw add sidecar     # adds @blazefw/sidecar
-blazefw add inspector   # adds @blazefw/inspector
-blazefw add snapshot    # adds @blazefw/snapshot
-blazefw add a11y        # adds @blazefw/a11y + blazefw-a11y
+npx -p create-blazefw blazefw add sync        # adds @blazefw/core + @blazefw/crdt + sync server
+npx -p create-blazefw blazefw add sidecar     # adds @blazefw/sidecar
+npx -p create-blazefw blazefw add inspector   # adds @blazefw/inspector
+npx -p create-blazefw blazefw add snapshot    # adds @blazefw/snapshot
+npx -p create-blazefw blazefw add a11y        # adds @blazefw/a11y + blazefw-a11y
 ```
+
+> Keep the `-p create-blazefw`. The npm package called just `blazefw` is somebody else's project.
 
 The `add` command:
 - Auto-detects your package manager (pnpm → yarn → npm)
@@ -100,11 +102,6 @@ The `add` command:
 ```bash
 # Skip interactive prompts — use defaults
 npx create-blazefw my-app --default
-
-# Specify renderer upfront
-npx create-blazefw my-app --renderer web
-npx create-blazefw my-app --renderer native
-npx create-blazefw my-app --renderer email
 
 # Use a specific package manager
 npx create-blazefw my-app --pm npm

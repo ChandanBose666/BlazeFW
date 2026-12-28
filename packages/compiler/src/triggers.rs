@@ -51,6 +51,7 @@ pub const SERVER_IMPORT_TRIGGERS: &[&str] = &[
     "@neondatabase/serverless",
     "@planetscale/database",
     "@libsql/client",
+    "@blazefw/server",
     "fs",
     "path",
     "os",

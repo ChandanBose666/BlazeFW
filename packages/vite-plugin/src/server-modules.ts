@@ -13,7 +13,7 @@ export const SERVER_MODULES = [
   "mongodb", "redis", "ioredis", "postgres", "mssql", "firebase-admin",
   "nodemailer", "jsonwebtoken", "bcrypt", "bcryptjs", "argon2", "stripe",
   "@aws-sdk", "resend", "@neondatabase/serverless", "@planetscale/database",
-  "@libsql/client",
+  "@libsql/client", "@blazefw/server",
   "fs", "path", "os", "child_process", "crypto", "net", "http", "https",
   "stream", "async_hooks", "cluster", "dgram", "dns", "http2", "inspector",
   "module", "perf_hooks", "readline", "repl", "tls", "v8", "vm",

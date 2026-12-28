@@ -103,8 +103,40 @@ export async function getUser(id) {
 > running the server half. For production, `vite build --ssr` after `vite build`
 > writes `dist-server/server.js`, which answers the calls and serves the site
 > with `@blazefw/server` (see `packages/server/README.md`, "Running a built
-> app"). It does not check who is calling: every exported server function is
-> public.
+> app"). Without a `blazefw.server.ts`, anyone may call every one of them.
+
+### Who may call a server function
+
+A server function has a public address, whatever the page shows. One file decides
+who may use it:
+
+```ts
+// src/blazefw.server.ts
+import { defineServer, Refused } from '@blazefw/server';
+
+export default defineServer({
+  async before({ request, fn }) {
+    const user = await userFromCookie(request.headers.get('cookie'));
+    if (!user && fn !== 'login') throw new Refused(401, 'Sign in first');
+    return { user };
+  },
+});
+```
+
+```tsx
+// any .blazefw.tsx file
+import server from './blazefw.server';
+
+export async function myOrders(limit: number) {
+  const { user } = server.context();          // what `before` returned
+  return db.orders.findMany({ where: { userId: user.id }, take: limit });
+}
+```
+
+`limit` is checked too. The compiler turns the parameter types into checks that
+run on the server: a call with the wrong type gets a 400, and properties the type
+doesn't have are dropped. Types imported from other files can't be read; the
+server build lists the arguments it doesn't check.
 
 ### Classification System
 
@@ -141,11 +173,17 @@ compiler which names lead to server code.
   reads `process.env`. Move the browser half to a file of its own. Variables that
   your Vite config replaces with `define` are fine
 
+- a server function that isn't `async` and doesn't say it returns a `Promise`. The
+  browser always gets a promise, and TypeScript would say otherwise
+
 **What is not caught**
 
 - a secret typed straight into a file that shows no sign of being server code:
-  `export const apiKey = "sk_live_..."`. Nothing sets that string apart from any
-  other. Read secrets from `process.env`
+  `export const apiKey = "..."`. Read secrets from `process.env`, or name the file
+  `*.server.ts`: nothing in it can reach the browser. That name is never needed
+  for files that already show they are server code. The build also warns about
+  strings with a telling format, such as `sk_live_...` or a database address with
+  a password, but it can't know every format
 - a function that needs no server resource but should not be public, such as a
   pricing rule. It counts as shared code and is sent to the browser
 - an exported function that only calls another exported server function. Both
@@ -739,7 +777,7 @@ The CLI injects axe-core into a JSDOM sandbox — no browser required. The WCAG 
 
 ## create-blazefw CLI
 
-`create-blazefw` is the official scaffolding CLI for BlazeFW. It sets up a new project interactively — picking your renderer and pillars — so you only install the packages you actually need.
+`create-blazefw` is the official scaffolding CLI for BlazeFW. It sets up a new project interactively — picking your pillars — so you only install the packages you actually need.
 
 > All `@blazefw` packages are live on npm. Run `npx create-blazefw` to scaffold a new project instantly.
 
@@ -754,11 +792,6 @@ npx create-blazefw my-app
 │
 ◇  What is your project named?
 │  my-app
-│
-◇  Which renderer do you need?
-│  ● Web (React)          — renders to HTML with inline styles
-│  ○ Native (React Native) — renders to RN View/Text/Pressable
-│  ○ Email (HTML strings)  — renders MSO-safe email HTML
 │
 ◇  Which pillars do you want to include?  (space to select)
 │  ◼ Zero-Fetch Sync      @blazefw/core + CRDT + WebSocket sync server
@@ -791,6 +824,9 @@ npx create-blazefw my-app
 > the package, so this works with **zero Rust setup**. Installing [Rust](https://rustup.rs)
 > just makes the slicer run a bit faster (the native binary is preferred when present).
 
+The project renders for the web. `@blazefw/native` and `@blazefw/email` have no
+template yet; add them to a project by hand.
+
 The generated project includes:
 
 - `vite.config.ts` wired to `@blazefw/vite-plugin`
@@ -804,13 +840,13 @@ If you skip a pillar at creation time, add it any time with:
 
 ```bash
 # Add a single pillar
-npx blazefw add sync
+npx -p create-blazefw blazefw add sync
 
 # Add multiple at once
-npx blazefw add snapshot a11y
+npx -p create-blazefw blazefw add snapshot a11y
 
 # Or let it prompt you interactively
-npx blazefw add
+npx -p create-blazefw blazefw add
 ```
 
 The `add` command auto-detects your package manager (pnpm → yarn → npm), copies the feature's template files into your project, merges the new deps into `package.json`, and runs install — without touching any existing files.
@@ -883,7 +919,7 @@ cd my-app
 pnpm dev
 ```
 
-That's it. The CLI prompts you for a renderer and which pillars to include, installs only what you need, and opens a working Dashboard. See [create-blazefw CLI](#create-blazefw-cli) for the full walkthrough.
+That's it. The CLI prompts you for the pillars to include, installs only what you need, and opens a working Dashboard. See [create-blazefw CLI](#create-blazefw-cli) for the full walkthrough.
 
 ---
 
@@ -910,11 +946,11 @@ pnpm dev
 **Run tests for individual packages:**
 
 ```bash
-cd packages/compiler  && cargo test   # Rust slicer + a11y scanner  (89 tests)
-cd packages/vite-plugin && pnpm test  # Vite plugin                 (39 tests)
-cd packages/server    && pnpm test    # HTTP server                 (24 tests)
+cd packages/compiler  && cargo test   # Rust slicer + a11y scanner  (93 tests)
+cd packages/vite-plugin && pnpm test  # Vite plugin                 (45 tests)
+cd packages/server    && pnpm test    # HTTP server                 (37 tests)
 cd packages/crdt      && cargo test   # CRDT WASM bridge            (12 tests)
-cd packages/web       && pnpm test    # Web renderer                (33 tests)
+cd packages/web       && pnpm test    # Web renderer                (37 tests)
 cd packages/email     && pnpm test    # Email renderer              (52 tests)
 cd packages/core      && pnpm test    # useSync hook + loader       (32 tests)
 cd packages/sync-server && pnpm test  # WebSocket sync server       (23 tests)
@@ -922,7 +958,7 @@ cd packages/sidecar   && pnpm test    # Sidecar Worker              (49 tests)
 cd packages/inspector && pnpm test    # BlazeFW Inspector           (59 tests)
 cd packages/snapshot  && pnpm test    # Snapshot Boundary           (39 tests)
 cd packages/a11y      && pnpm test    # Accessibility Layer         (124 tests)
-cd packages/create-blazefw && pnpm test  # Scaffolder                (14 tests)
+cd packages/create-blazefw && pnpm test  # Scaffolder                (17 tests)
 ```
 
 > **Windows note:** `cargo` is not on Git Bash's PATH by default. Either run Rust commands in Windows CMD, or add `export PATH="/c/Users/$USER/.cargo/bin:$PATH"` to your `~/.bashrc`.

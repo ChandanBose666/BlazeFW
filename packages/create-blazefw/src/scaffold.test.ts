@@ -10,7 +10,7 @@
  * uses Node's built-in `node:test` runner.
  */
 import { strict as assert } from 'node:assert';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -24,12 +24,10 @@ after(() => {
   rmSync(ROOT, { recursive: true, force: true });
 });
 
-type Renderer = 'web' | 'native' | 'email';
-
-function run(features: FeatureId[], renderer: Renderer = 'web') {
+function run(features: FeatureId[]) {
   const destDir = join(ROOT, `proj-${counter++}`);
   mkdirSync(destDir, { recursive: true });
-  scaffold({ destDir, projectName: 'demo-app', renderer, features });
+  scaffold({ destDir, projectName: 'demo-app', features });
   const read = (rel: string) => readFileSync(join(destDir, rel), 'utf8');
   return {
     destDir,
@@ -90,10 +88,30 @@ describe('scaffold — package.json', () => {
     assert.ok(pkg.dependencies['react-dom'], 'missing react-dom');
   });
 
-  it('picks the renderer package matching the chosen renderer', () => {
-    assert.ok(run([], 'web').pkg.dependencies['@blazefw/web']);
-    assert.ok(run([], 'native').pkg.dependencies['@blazefw/native']);
-    assert.ok(run([], 'email').pkg.dependencies['@blazefw/email']);
+  it('installs every @blazefw package its files import', () => {
+    const { pkg, destDir } = run(['sync', 'sidecar', 'inspector', 'snapshot', 'a11y']);
+    const imported = readdirSync(join(destDir, 'src'), { recursive: true, encoding: 'utf8' })
+      .filter((f) => /\.[jt]sx?$/.test(f))
+      .flatMap((f) => [...readFileSync(join(destDir, 'src', f), 'utf8').matchAll(/from ['"](@blazefw\/[\w-]+)/g)])
+      .map((m) => m[1]!);
+    assert.ok(imported.includes('@blazefw/web'));
+    for (const name of imported) assert.ok({ ...pkg.dependencies, ...pkg.devDependencies }[name], `${name} is imported but not installed`);
+  });
+
+  it('asks for versions that match the packages in this repository', () => {
+    const { pkg } = run(['sync', 'sidecar', 'inspector', 'snapshot', 'a11y']);
+    for (const [name, range] of Object.entries({ ...pkg.dependencies, ...pkg.devDependencies })) {
+      if (!name.startsWith('@blazefw/')) continue;
+      const manifest = new URL(`../../${name.replace('@blazefw/', '')}/package.json`, import.meta.url);
+      const { version } = JSON.parse(readFileSync(manifest, 'utf8')) as { version: string };
+      // Before 1.0, ^0.2.0 means 0.2.x only.
+      assert.equal(range.split('.').slice(0, 2).join('.'), `^${version.split('.').slice(0, 2).join('.')}`, name);
+    }
+  });
+
+  it('does not offer renderers that have no template', () => {
+    const cli = readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8');
+    assert.doesNotMatch(cli, /native|email/i);
   });
 
   it('merges feature dependencies and files', () => {
@@ -125,6 +143,22 @@ describe('scaffold — package.json', () => {
 });
 
 describe('scaffold — generated app', () => {
+  it('has text you can read on its own background (WCAG AA, 4.5 to 1)', () => {
+    const { appComponent, read } = run(['sync']);
+    const html = read('index.html');
+    const color = (name: string) => new RegExp(`--blazefw-${name}: (#\\w{6})`).exec(html)![1]!;
+    const light = (hex: string) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
+      .map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4))
+      .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i]!, 0);
+    const ratio = (a: string, b: string) => { const [x, y] = [light(a), light(b)]; return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
+    const body = /body \{[^}]*[ ;]color: (#\w{6})/.exec(html)?.[1];
+    assert.ok(body, 'body sets no text color, so text is black on a dark page');
+    for (const behind of [color('background'), color('surface')])
+      for (const text of [body, color('primary'), color('muted-fg')]) assert.ok(ratio(text, behind) >= 4.5, `${text} on ${behind}`);
+    for (const name of ['primary', 'danger']) assert.ok(ratio(color(`${name}-fg`), color(name)) >= 4.5, name);
+    assert.doesNotMatch(appComponent, /color="muted"/);
+  });
+
   it('is branded BlazeFW (no legacy "ultimate"/"nexus" names)', () => {
     const { appComponent } = run(['sync']);
     assert.match(appComponent, /Powered by BlazeFW/);

@@ -1,5 +1,4 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import type { RpcFunction } from "./bridge.js";
 
 export const RPC_PREFIX = "/api/__blazefw/";
 
@@ -27,7 +26,9 @@ export async function __blazefw_rpc(path, args) {
     throw new Error("[blazefw] " + name + "(): no BlazeFW server answered at " + path + " (HTTP " + res.status + ")");
   }
   if (!res.ok) {
-    throw new Error("[blazefw] " + name + "() failed on the server: " + (body?.error?.message ?? "HTTP " + res.status));
+    const error = new Error("[blazefw] " + name + "() failed on the server: " + (body?.error?.message ?? "HTTP " + res.status));
+    error.status = res.status;
+    throw error;
   }
   return body;
 }
@@ -39,11 +40,15 @@ export function endpointName(url: string | undefined): string | null {
   return path.startsWith(RPC_PREFIX) ? path.slice(RPC_PREFIX.length) : null;
 }
 
-/** Turns named wire args back into the real function's argument list. */
-export function toPositional(fn: RpcFunction, args: Record<string, unknown>): unknown[] {
-  return fn.params.flatMap((p) => {
-    const value = args[p.name];
-    return p.rest ? (Array.isArray(value) ? value : []) : [value];
+/** The request as `before` sees it, with everything but the body, which has been read. */
+export function toWebRequest(req: IncomingMessage): Request {
+  const headers = new Headers();
+  for (const [name, value] of Object.entries(req.headers)) {
+    for (const v of Array.isArray(value) ? value : [value ?? ""]) headers.append(name, v);
+  }
+  return new Request(`http://${req.headers.host ?? "localhost"}${req.url ?? "/"}`, {
+    method: req.method,
+    headers,
   });
 }
 

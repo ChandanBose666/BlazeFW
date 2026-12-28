@@ -132,6 +132,7 @@ pub(crate) struct ItemInfo {
     hook: bool,
     /// A function that returns UI. Its result cannot travel over an RPC call.
     pub component: bool,
+    returns: Returns,
     /// The server imports it uses, spelled out for error messages.
     via: Vec<String>,
     class: bool,
@@ -377,17 +378,40 @@ fn is_class(item: &ModuleItem) -> bool {
     )
 }
 
-fn is_async(item: &ModuleItem) -> bool {
-    struct TopFn(bool);
-    impl Visit for TopFn {
-        fn visit_function(&mut self, f: &Function) {
-            self.0 = f.is_async;
-        }
-        fn visit_arrow_expr(&mut self, a: &ArrowExpr) {
-            self.0 = a.is_async;
+/// What a call to a function hands back, before anything is awaited.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Returns {
+    /// `async`, or declared as `Promise<...>`.
+    Promise,
+    Value,
+    /// `function*`: a stream of values, which one JSON answer can't carry.
+    Stream,
+}
+
+fn returns(item: &ModuleItem) -> Returns {
+    struct TopFn(Returns);
+    impl TopFn {
+        fn set(&mut self, is_async: bool, is_generator: bool, ty: &Option<Box<TsTypeAnn>>) {
+            let promise = ty.as_ref().is_some_and(|t| {
+                matches!(t.type_ann.as_ref(), TsType::TsTypeRef(r)
+                    if matches!(&r.type_name, TsEntityName::Ident(i) if i.sym.as_ref() == "Promise"))
+            });
+            self.0 = match (is_generator, is_async || promise) {
+                (true, _) => Returns::Stream,
+                (_, true) => Returns::Promise,
+                _ => Returns::Value,
+            };
         }
     }
-    let mut v = TopFn(false);
+    impl Visit for TopFn {
+        fn visit_function(&mut self, f: &Function) {
+            self.set(f.is_async, f.is_generator, &f.return_type);
+        }
+        fn visit_arrow_expr(&mut self, a: &ArrowExpr) {
+            self.set(a.is_async, a.is_generator, &a.return_type);
+        }
+    }
+    let mut v = TopFn(Returns::Value);
     if is_callable(item) {
         item.visit_with(&mut v);
     }
@@ -558,7 +582,9 @@ impl Classifier {
                 });
                 // An async lower-case function holding JSX is server code that
                 // passes markup on (an email, say), not something React renders.
-                let component = callable && usage.jsx && (capitalised || !is_async(item));
+                let returns = returns(item);
+                let component =
+                    callable && usage.jsx && (capitalised || returns != Returns::Promise);
                 let ui = usage.hook || component || (usage.jsx && !callable);
                 let mut via: Vec<String> = usage
                     .refs
@@ -588,6 +614,7 @@ impl Classifier {
                     ui,
                     hook: usage.hook,
                     component,
+                    returns,
                     class: is_class(item),
                 }
             })
@@ -713,6 +740,25 @@ impl Classifier {
                     });
                 }
             }
+        }
+
+        // In the browser every server function returns a promise. TypeScript sees
+        // the function as written, so it has to say so there too.
+        for (i, item) in items.iter().enumerate().filter(|_| may_cross) {
+            let called = item.exported || boundary.contains(&i);
+            if !(item.server && item.callable && called) || item.component || item.client || item.hook {
+                continue;
+            }
+            let problem = match item.returns {
+                Returns::Promise => continue,
+                Returns::Value => "is a server function, so the browser gets a promise from it. Make it `async`",
+                Returns::Stream => "is a generator, and a call to the server brings back one value. Return a list",
+            };
+            let way_out = if item.exported { ", or don't export it if only the server uses it" } else { "" };
+            errors.push(BoundaryError {
+                message: format!("{} {problem}{way_out}.", describe(item)),
+                span: item.span,
+            });
         }
 
         for (i, item) in items.iter_mut().enumerate() {

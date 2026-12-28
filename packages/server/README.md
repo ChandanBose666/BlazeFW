@@ -70,8 +70,9 @@ export async function getUser(id) {
   The first keeps pages on other sites from calling functions with a visitor's
   cookies: browsers ask before sending JSON across origins, and this server
   allows none.
-- **Missing:** arguments and callers are not checked. Every function in the
-  registry is public.
+- Arguments are checked against the types the function was written with, as far
+  as the compiler can read them (400 otherwise). See `src/rpc/args.ts`.
+- `blazefw.server.ts` decides who may call (see "Who may call").
 - The demo in `apps/web/src/main.ts` still calls the route by hand and has no
   `.blazefw.tsx` file.
 
@@ -90,9 +91,25 @@ doesn't say `"type": "module"`.
 
 - Run both builds: the second uses a list that the first writes.
 - Packages stay external, so `node_modules` has to be there at run time.
-- **Every exported server function in a `.blazefw` file the site loads can be
-  called by anyone who can reach the server.** Check inside the function who is
-  asking and what they sent.
+- **Every exported server function in a `.blazefw` file the site loads has a
+  public address.** The build says so when nothing decides who may call them.
+
+## Who may call
+
+`blazefw.server.ts`, next to `vite.config.ts` or in `src/`, has what
+`defineServer` returns as its default export. `vite dev` and the built server
+both use it.
+
+- `before({ fn, args, request, headers })` runs before every call. `args` are the
+  checked arguments by name, `request` is the HTTP request without its body, and
+  `headers` go out with the answer: `headers.append("set-cookie", ...)`.
+- `throw new Refused(status, message)` stops the call, in `before` or in a server
+  function. The browser gets both: `error.status` and the message. Any other
+  error is a 500 without details.
+- What `before` returns is what `server.context()` gives inside the function. To
+  set a cookie there, return `headers` too.
+- A `before` that returns nothing refuses every call, and a default export that
+  isn't from `defineServer` stops the server from starting.
 
 ## Running in dev
 

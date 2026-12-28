@@ -19,6 +19,15 @@ export interface Endpoint {
   fn: RpcFunction;
 }
 
+/** The app's `defineServer` file, or an error when it can't be told which one counts. */
+export function findServerFile(root: string): { file?: string } | { error: string } {
+  const found = ["", "src"].flatMap((dir) =>
+    ["ts", "mts", "js", "mjs"].map((ext) => join(root, dir, `blazefw.server.${ext}`)).filter(existsSync),
+  );
+  if (found.length > 1) return { error: `found ${found.join(" and ")}. Keep one of them.` };
+  return { file: found[0] };
+}
+
 /** The part of the user's config a server build reads. */
 type BuildInput = Pick<UserConfig, "build">;
 
@@ -59,31 +68,54 @@ export function writeEndpoints(cacheDir: string, root: string, endpoints: Iterab
   writeFileSync(listPath(cacheDir), JSON.stringify(list, null, 2));
 }
 
+/** What someone should know before this server is reachable: who may call, and what isn't checked. */
+export function serverNotes(root: string, endpoints: readonly Endpoint[]): string[] {
+  const guard = findServerFile(root);
+  const names = endpoints.map((e) => e.fn.name).join(", ");
+  const unchecked = endpoints.flatMap(({ fn }) =>
+    fn.params.filter((p) => p.unchecked.length > 0).map((p) => `${fn.name}(${p.name}): ${p.unchecked.join(", ")}`),
+  );
+  return [
+    ...("file" in guard && guard.file ? [] : endpoints.length > 0
+      ? [`anyone who can reach this server can call: ${names}. Add blazefw.server.ts with defineServer() to decide who may.`]
+      : []),
+    ...(unchecked.length > 0
+      ? [`these arguments are passed on unchecked, because the compiler can't read their types:\n  ${unchecked.join("\n  ")}`]
+      : []),
+  ];
+}
+
 /** The server's entry module, or an error message. */
 export function serverEntry(
   config: { root: string; cacheDir: string; build: { outDir: string } },
-): { code: string } | { error: string } {
+): { code: string; notes: string[] } | { error: string } {
   if (!existsSync(listPath(config.cacheDir))) {
     return { error: "run `vite build` before `vite build --ssr`: it finds out which functions the site calls." };
   }
   const endpoints = JSON.parse(readFileSync(listPath(config.cacheDir), "utf8")) as Endpoint[];
   const files = [...new Set(endpoints.map((e) => e.file))];
   const outDir = resolve(config.root, config.build.outDir);
+  const guard = findServerFile(config.root);
+  if ("error" in guard) return guard;
   const site = toUrlPath(relative(outDir, outDir.replace(/-server$/, "")));
   return {
+    notes: serverNotes(config.root, endpoints),
     code: [
       `import { registerServerFn, start } from "@blazefw/server";`,
       `import { fileURLToPath } from "node:url";`,
       ...files.map(
         (f, i) => `import * as m${i} from ${JSON.stringify(toUrlPath(resolve(config.root, f)))};`,
       ),
+      // A namespace import, so that a missing default export is caught by start().
+      ...(guard.file ? [`import * as guard from ${JSON.stringify(toUrlPath(guard.file))};`] : []),
       // An unnamed default export has no name to be listed under.
       `const pick = (m, name) => m.__blazefw_functions?.[name] ?? m.default;`,
       ...endpoints.map(({ file, fn }) => {
         const name = JSON.stringify(fn.name);
-        return `registerServerFn(${name}, pick(m${files.indexOf(file)}, ${name}), ${JSON.stringify(fn.params)});`;
+        const params = fn.params.map(({ unchecked: _, ...param }) => param);
+        return `registerServerFn(${name}, pick(m${files.indexOf(file)}, ${name}), ${JSON.stringify(params)});`;
       }),
-      `start({ demo: false, site: fileURLToPath(new URL(${JSON.stringify(site)}, import.meta.url)) });`,
+      `start({ demo: false, ${guard.file ? "server: guard.default ?? null, " : ""}site: fileURLToPath(new URL(${JSON.stringify(site)}, import.meta.url)) });`,
     ].join("\n"),
   };
 }

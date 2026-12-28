@@ -1,19 +1,27 @@
 {
   "name": "@blazefw/vite-plugin",
-  "version": "0.1.5",
+  "version": "0.2.0",
   "description": "BlazeFW Vite plugin — intercepts .blazefw.tsx files and routes them through the Rust compiler binary via stdin/stdout JSON bridge, splitting each file into server and client bundles automatically",
   "type": "module",
   "main": "./dist/index.js",
   "exports": {
     ".": "./dist/index.js"
   },
+  "files": [
+    "dist",
+    "src",
+    "!src/**/*.test.ts",
+    "!src/__tests__"
+  ],
   "scripts": {
     "build": "tsc",
+    "prepack": "tsc",
     "dev": "tsc --watch",
     "test": "tsc && node --test test/plugin.test.mjs"
   },
   "dependencies": {
-    "@blazefw/compiler": "workspace:*"
+    "@blazefw/compiler": "workspace:*",
+    "@blazefw/server": "workspace:*"
   },
   "devDependencies": {
     "vite": "^5.0.0",

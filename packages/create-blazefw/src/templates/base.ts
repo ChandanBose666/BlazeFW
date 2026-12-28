@@ -4,23 +4,13 @@ import type { FeatureId } from '../features.js';
 
 export interface BaseTemplateOptions {
   projectName: string;
-  renderer: 'web' | 'native' | 'email';
   features: FeatureId[];
 }
-
-// ─── Renderer package map ─────────────────────────────────────────────────────
-
-const RENDERER_PKG: Record<string, string> = {
-  web: '@blazefw/web',
-  native: '@blazefw/native',
-  email: '@blazefw/email',
-};
 
 // ─── package.json ─────────────────────────────────────────────────────────────
 
 export function packageJson(opts: BaseTemplateOptions): string {
-  const { projectName, renderer } = opts;
-  const rendererPkg = RENDERER_PKG[renderer];
+  const { projectName } = opts;
 
   return JSON.stringify(
     {
@@ -35,13 +25,13 @@ export function packageJson(opts: BaseTemplateOptions): string {
       },
       dependencies: {
         '@blazefw/primitives': '^0.1.0',
-        [rendererPkg]: '^0.1.0',
+        '@blazefw/web': '^0.1.6',
         react: '^18.3.1',
         'react-dom': '^18.3.1',
       },
       devDependencies: {
-        '@blazefw/compiler': '^0.1.0',
-        '@blazefw/vite-plugin': '^0.1.0',
+        '@blazefw/compiler': '^0.2.0',
+        '@blazefw/vite-plugin': '^0.2.0',
         '@types/node': '^22.0.0',
         '@types/react': '^18',
         '@types/react-dom': '^18',
@@ -139,18 +129,19 @@ export function indexHtml(projectName: string): string {
     <title>${projectName}</title>
     <style>
       *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
-      body { font-family: system-ui, -apple-system, sans-serif; background: #0f0f0f; }
+      body { font-family: system-ui, -apple-system, sans-serif; background: #0f0f0f; color: #f3f4f6; }
       :root {
         --blazefw-background: #0f0f0f;
         --blazefw-surface: #1a1a1a;
         --blazefw-border: #2a2a2a;
-        --blazefw-primary: #6366f1;
-        --blazefw-primary-fg: #ffffff;
+        --blazefw-primary: #818cf8;
+        --blazefw-primary-fg: #0f0f0f;
         --blazefw-secondary: #374151;
         --blazefw-secondary-fg: #d1d5db;
         --blazefw-success: #22c55e;
         --blazefw-warning: #f59e0b;
         --blazefw-danger: #ef4444;
+        --blazefw-danger-fg: #0f0f0f;
         --blazefw-muted: #374151;
         --blazefw-muted-fg: #9ca3af;
       }
@@ -217,14 +208,14 @@ export function appComponent(opts: BaseTemplateOptions): string {
     : `
       {/* ── Active pillars ───────────────────────────────────────────── */}
       <Stack direction="column" gap={3}>
-        <Text variant="label" color="muted">Active pillars</Text>
+        <Text variant="label" color="muted-fg">Active pillars</Text>
         <Stack direction="row" gap={4} wrap>
 ${features.map((f) => {
   const card = FEATURE_CARDS[f];
   return `          <Stack direction="column" gap={2} padding={4} background="surface" radius="md" flex={1}>
             <Text variant="title">${card.emoji}</Text>
             <Text variant="label">${card.label}</Text>
-            <Text variant="caption" color="muted">${card.desc}</Text>
+            <Text variant="caption" color="muted-fg">${card.desc}</Text>
           </Stack>`;
 }).join('\n')}
         </Stack>
@@ -237,7 +228,7 @@ ${features.map((f) => {
         <Text variant="body">{synced ? '🟢' : '⚪'}</Text>
         <Stack direction="column" gap={1}>
           <Text variant="label">Zero-Fetch Sync</Text>
-          <Text variant="caption" color="muted">
+          <Text variant="caption" color="muted-fg">
             {synced
               ? \`Last ping \${doc.ping}. Open this page in a second tab to see it there too.\`
               : 'Start the server with node src/sync-server.js, reload, then press Ping.'}
@@ -267,14 +258,14 @@ export function App() {
       {/* ── Header ───────────────────────────────────────────────────── */}
       <Stack direction="column" gap={2}>
         <Text variant="display" color="primary">${projectName}</Text>
-        <Text variant="body" color="muted">
+        <Text variant="body" color="muted-fg">
           Powered by BlazeFW — write once, render everywhere.
         </Text>
       </Stack>
 
       {/* ── Counter demo ─────────────────────────────────────────────── */}
       <Stack direction="column" gap={3} padding={6} background="surface" radius="md">
-        <Text variant="label" color="muted">Counter — using semantic primitives</Text>
+        <Text variant="label" color="muted-fg">Counter — using semantic primitives</Text>
         <Stack direction="row" gap={4} align="center">
           <Action variant="secondary" onPress={() => setCount((c) => c - step)}>− {step}</Action>
           <Text variant="display">{count}</Text>
@@ -282,7 +273,7 @@ export function App() {
           <Action variant="ghost" onPress={() => setCount(0)}>Reset</Action>
         </Stack>
         <Stack direction="row" gap={2} align="center">
-          <Text variant="caption" color="muted">Step:</Text>
+          <Text variant="caption" color="muted-fg">Step:</Text>
           {[1, 5, 10].map((s) => (
             <Action
               key={s}
@@ -300,11 +291,11 @@ ${syncNote}${featureCardJsx}
       <Stack direction="column" gap={3} padding={4} background="surface" radius="md">
         <Text variant="label">Next steps</Text>
         <Stack direction="column" gap={2}>
-          <Text variant="body" color="muted">
+          <Text variant="body" color="muted-fg">
             Edit <Text variant="code">src/App.blazefw.tsx</Text> — the compiler auto-splits
             server and client bundles, no annotations needed.
           </Text>
-          <Text variant="body" color="muted">
+          <Text variant="body" color="muted-fg">
             Add more UI with <Text variant="code">Stack</Text>, <Text variant="code">Text</Text>,{' '}
             <Text variant="code">Action</Text>, and <Text variant="code">Input</Text> from{' '}
             <Text variant="code">@blazefw/web</Text>.

@@ -24,6 +24,12 @@ const LOADS =
 /** Vite leaves `require` alone in these, so a browser never loads what it names. */
 const ES_MODULE = /^\s*(?:import\b(?!\s*\()|export\b)/m;
 
+/**
+ * `db.server.ts`: a name that says the file must never reach the browser.
+ * Optional, for files whose content doesn't show it, such as a list of keys.
+ */
+export const isServerFile = (file: string) => /\.server\.[cm]?[jt]sx?$/.test(file);
+
 /** Resolves a specifier the way the browser build does, or `undefined`. */
 export type Resolve = (source: string, importer: string) => Promise<string | undefined>;
 
@@ -92,6 +98,7 @@ export class ServerGraph {
     const hints = (f: AppFile): ServerImport[] => [
       ...[...f.edges].flatMap(([source, target]): ServerImport[] => {
         if (target === null) return [{ source, names: null }];
+        if (isServerFile(target)) return [{ source, names: null }];
         const { has_server_code, server_exports } = files.get(target)!.analysis;
         if (!has_server_code) return [];
         return [{ source, names: server_exports.includes("*") ? null : server_exports }];

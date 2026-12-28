@@ -73,3 +73,25 @@ describe("Input — ARIA props", () => {
     expect(input).not.toHaveAttribute("aria-invalid");
   });
 });
+
+describe("Input — label, hint and focus", () => {
+  it("ties the visible label to the field, so a click on it moves the focus", () => {
+    const { container, getByText } = render(<><Input fieldLabel="Email" /><Input fieldLabel="Name" /></>);
+    const fields = container.querySelectorAll("input");
+    expect((getByText("Email") as HTMLLabelElement).control).toBe(fields[0]);
+    expect((getByText("Name") as HTMLLabelElement).control).toBe(fields[1]);
+  });
+
+  it("describes the field with its hint or error, next to the app's own description", () => {
+    const { container } = render(<><Input fieldLabel="A" hint="Work address" aria-describedby="more" /><Input fieldLabel="B" error="Too short" /></>);
+    const [a, b] = [...container.querySelectorAll("input")].map((el) => el.getAttribute("aria-describedby")!.split(" "));
+    expect(a![0]).toBe("more");
+    expect(document.getElementById(a![1]!)).toHaveTextContent("Work address");
+    expect(document.getElementById(b![0]!)).toHaveTextContent("Too short");
+  });
+
+  it("leaves the browser's focus outline alone", () => {
+    const { container } = render(<Input fieldLabel="A" />);
+    expect(container.querySelector("input")!.style.outline).toBe("");
+  });
+});

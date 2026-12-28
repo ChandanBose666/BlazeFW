@@ -326,6 +326,9 @@ importers:
       '@blazefw/compiler':
         specifier: workspace:*
         version: link:../compiler
+      '@blazefw/server':
+        specifier: workspace:*
+        version: link:../server
     devDependencies:
       typescript:
         specifier: ^5.4.0

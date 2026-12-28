@@ -16,7 +16,6 @@ const BASE_STYLE: CSSProperties = {
   textDecoration: "none",
   fontFamily:     "inherit",
   lineHeight:     1,
-  outline:        "none",
   transition:     "opacity 150ms ease, background-color 150ms ease",
 };
 

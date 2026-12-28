@@ -1,3 +1,4 @@
+import type { ServerFnParam } from "@blazefw/server/dev";
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { resolve, dirname } from "node:path";
@@ -21,7 +22,7 @@ export interface SliceResult {
 
 export interface RpcFunction {
   name: string;
-  params: { name: string; rest: boolean }[];
+  params: (ServerFnParam & { /** Parts of its type that aren't checked. */ unchecked: string[] })[];
 }
 
 /** An import that leads to server code, as the compiler is told about it. */

@@ -28,7 +28,7 @@ function syncTemplate(): FeatureTemplate {
   return {
     deps: {
       dependencies: {
-        '@blazefw/core': '^0.1.0',
+        '@blazefw/core': '^0.2.0',
         '@blazefw/crdt': '^0.1.0',
         '@blazefw/sync-server': '^0.1.0',
       },
