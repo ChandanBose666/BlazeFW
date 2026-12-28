@@ -173,6 +173,9 @@ compiler which names lead to server code.
   reads `process.env`. Move the browser half to a file of its own. Variables that
   your Vite config replaces with `define` are fine
 
+- a server function that isn't `async` and doesn't say it returns a `Promise`. The
+  browser always gets a promise, and TypeScript would say otherwise
+
 **What is not caught**
 
 - a secret typed straight into a file that shows no sign of being server code:
@@ -942,7 +945,7 @@ pnpm dev
 **Run tests for individual packages:**
 
 ```bash
-cd packages/compiler  && cargo test   # Rust slicer + a11y scanner  (91 tests)
+cd packages/compiler  && cargo test   # Rust slicer + a11y scanner  (93 tests)
 cd packages/vite-plugin && pnpm test  # Vite plugin                 (41 tests)
 cd packages/server    && pnpm test    # HTTP server                 (37 tests)
 cd packages/crdt      && cargo test   # CRDT WASM bridge            (12 tests)

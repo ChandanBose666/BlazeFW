@@ -587,3 +587,34 @@ export async function f(o: Order, when: Date, t: Tree, c: Child, x, y: any, z: {
     assert_eq!(unchecked, ["Order", "Date", "Tree", "Child", "no type", "any", "Order", "Partial"]);
     assert_eq!(p[6].check, serde_json::json!({ "object": { "order": "any", "id": "string" } }));
 }
+
+#[test]
+fn a_server_function_has_to_return_a_promise() {
+    for f in [
+        "export function getUser(id: string) { return process.env.X + id; }",
+        "export const getUser = (id: string) => process.env.X + id;",
+        "function getUser(id: string): string { return process.env.X + id; }",
+    ] {
+        let e = error(&format!("{f}\n{BUTTON}"));
+        assert!(e.contains("line 1") && e.contains("`getUser`") && e.contains("`async`"), "{e}");
+    }
+    let e = error("export async function* getUser(id: string) { yield process.env.X; }");
+    assert!(e.contains("generator"), "{e}");
+}
+
+#[test]
+fn functions_that_return_a_promise_or_stay_on_the_server_are_fine() {
+    let r = slice(
+        r#"
+function sign(id: string) { return process.env.JWT + id; }
+function* pages() { yield process.env.X; }
+export async function a(id: string) { return sign(id) + [...pages()]; }
+export function b(): Promise<string> { return a(process.env.X!); }
+export const c = (): Promise<string> => a(process.env.X!);
+export function shared(n: number) { return n * 2; }
+"#,
+    );
+    let names: Vec<_> = r.rpc.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["a", "b", "c"]);
+    assert!(r.client_js.contains("n * 2"));
+}
