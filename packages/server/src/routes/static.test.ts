@@ -15,6 +15,7 @@ beforeAll(() => {
   mkdirSync(join(root, "dist", "assets"), { recursive: true });
   writeFileSync(join(root, "dist", "index.html"), "<h1>home</h1>");
   writeFileSync(join(root, "dist", "assets", "app-1a2b.js"), "console.log(1)");
+  writeFileSync(join(root, "dist", "assets", "big.js"), "a".repeat(5000));
   writeFileSync(join(root, "server.js"), "const secret = 1");
 });
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -49,6 +50,41 @@ describe("serving a built site", () => {
     for (const path of ["/../server.js", "/%2e%2e/server.js", "/..%2fserver.js", "/assets/..%5c..%5c..%5cserver.js"]) {
       expect(await (await get(path)).text()).not.toContain("secret");
     }
+  });
+
+  it("finds the site under Vite's base, and without it for a proxy that takes it off", async () => {
+    const at = (path: string, init?: RequestInit) =>
+      createApp({ demo: false, site: join(root, "dist"), base: "/app/" }).request(path, init);
+    for (const path of ["/app/", "/app", "/app/books/12", "/"]) {
+      expect([path, await (await at(path, page)).text()]).toEqual([path, "<h1>home</h1>"]);
+    }
+    for (const path of ["/app/assets/app-1a2b.js", "/assets/app-1a2b.js"]) {
+      const res = await at(path);
+      expect([path, res.status, res.headers.get("cache-control")]).toEqual([path, 200, expect.stringMatching(/immutable/)]);
+    }
+    expect((await at("/app/assets/nope.js")).status).toBe(404);
+    expect((await at("/application/assets/app-1a2b.js")).status).toBe(404);
+    for (const path of ["/app/../server.js", "/app/%2e%2e/server.js", "/app/..%2fserver.js", "/app//../server.js"]) {
+      expect(await (await at(path)).text()).not.toContain("secret");
+    }
+  });
+
+  it("sends files packed to browsers that take that, but not a part of one, and no answer to a call", async () => {
+    const gzip = { "accept-encoding": "gzip" };
+    const res = await get("/assets/big.js", { headers: gzip });
+    expect([res.headers.get("content-encoding"), res.headers.get("vary")]).toEqual(["gzip", "Accept-Encoding"]);
+    const text = await new Response(res.body!.pipeThrough(new DecompressionStream("gzip"))).text();
+    expect(text).toBe("a".repeat(5000));
+    expect((await get("/assets/big.js")).headers.get("content-encoding")).toBeNull();
+    const part = await get("/assets/big.js", { headers: { ...gzip, range: "bytes=0-2999" } });
+    expect([part.status, part.headers.get("content-encoding")]).toEqual([206, null]);
+    registerServerFn("long", async () => "a".repeat(5000));
+    const call = await get("/api/__blazefw/long", { method: "POST", body: "{}", headers: { ...gzip, "content-type": "application/json" } });
+    expect([call.status, call.headers.get("content-encoding")]).toEqual([200, null]);
+  });
+
+  it("tells browsers to believe the type of a file", async () => {
+    expect((await get("/assets/app-1a2b.js")).headers.get("x-content-type-options")).toBe("nosniff");
   });
 
   it("leaves out the demo function and the error route", async () => {

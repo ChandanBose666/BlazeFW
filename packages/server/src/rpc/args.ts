@@ -75,6 +75,10 @@ const isObject = (v: unknown): v is Record<string, unknown> =>
 function apply(check: Check, value: unknown, path: string): Applied {
   if (check === "any") return { value };
   if (typeof check === "string") {
+    // `1e999` is valid JSON, and Infinity in JavaScript.
+    if (check === "number" && typeof value === "number" && !Number.isFinite(value)) {
+      return { error: `${path} must be a number` };
+    }
     const actual = value === null ? "null" : typeof value;
     return actual === check ? { value } : { error: `${path} must be ${EXPECTED[check]}` };
   }

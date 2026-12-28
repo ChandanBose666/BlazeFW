@@ -14,6 +14,7 @@ describe("prepareArgs", () => {
     expect(one("string", undefined)).toBe("x must be a string");
     expect(one("string", null)).toBe("x must be a string");
     expect(one("number", "1")).toBe("x must be a number");
+    expect(one("number", JSON.parse("1e999"))).toBe("x must be a number");
     expect(one("boolean", 0)).toBe("x must be true or false");
     expect(one({ array: "number" }, [1, "2"])).toBe("x[1] must be a number");
     expect(one({ array: "number" }, { length: 1 })).toBe("x must be a list");

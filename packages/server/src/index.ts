@@ -1,6 +1,8 @@
 import { serve } from "@hono/node-server";
 import { pathToFileURL } from "node:url";
 import { createApp, type AppOptions } from "./app.js";
+import { missingFromEnvironment } from "./env-file.js";
+import { survivePromisesNobodyAwaits } from "./rpc/background.js";
 
 export { createApp, type AppOptions } from "./app.js";
 export {
@@ -21,6 +23,14 @@ export {
 export function start(options?: AppOptions): void {
   const port = Number(process.env.PORT ?? 3000);
   const app = createApp(options);
+  survivePromisesNobodyAwaits();
+  const missing = missingFromEnvironment();
+  if (missing.length > 0) {
+    console.warn(
+      `[blazefw] .env sets ${missing.join(", ")}, but this process didn't get them. ` +
+        `Start it with \`node --env-file=.env\`, or set them where it runs.`,
+    );
+  }
 
   serve({ fetch: app.fetch, port }, (info) => {
     console.log(

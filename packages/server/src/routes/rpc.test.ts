@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../app.js";
+import { Refused } from "../access.js";
 import { registerServerFn } from "../rpc/registry.js";
 import { MAX_BODY_BYTES } from "./rpc.js";
 
@@ -115,6 +116,25 @@ describe("POST /api/__blazefw/:fnName", () => {
     } as RequestInit);
     expect(res.status).toBe(413);
     expect((await res.json()).error.message).toBe("Request body too large");
+  });
+
+  it("answers and logs a function that throws something other than an Error", async () => {
+    for (const thrown of ["text", null, { code: 7 }]) {
+      registerServerFn("odd", async () => { throw thrown; });
+      const res = await callRpc("/api/__blazefw/odd", "{}");
+      expect([res.status, (await res.json()).error.message]).toEqual([500, "Internal server error"]);
+    }
+    const log = errorSpy.mock.calls.join("\n");
+    expect(log).toMatch(/odd\(\) threw 'text'/);
+    expect(log).toMatch(/odd\(\) threw null/);
+    expect(log).toMatch(/code: 7/);
+  });
+
+  it("doesn't take a refusal with a status that isn't one", async () => {
+    for (const status of [200, 302, 99999, NaN]) {
+      registerServerFn("odd", async () => { throw new Refused(status as 403, "no"); });
+      expect((await callRpc("/api/__blazefw/odd", "{}")).status).toBe(500);
+    }
   });
 
   it("routes a throwing function through the structured 500 handler", async () => {

@@ -13,7 +13,10 @@ export class Refused extends Error {
 
 /** Compared by name: a bundled app and this package may hold two copies of the class. */
 export function isRefused(cause: unknown): cause is Refused {
-  return cause instanceof Error && cause.name === "Refused" && typeof (cause as Refused).status === "number";
+  if (!(cause instanceof Error) || cause.name !== "Refused") return false;
+  // Any other number would turn the refusal into an answer, or into no answer.
+  const { status } = cause as Refused;
+  return Number.isInteger(status) && status >= 400 && status < 500;
 }
 
 export interface Call {

@@ -15,6 +15,8 @@ export interface AppOptions {
   demo?: boolean;
   /** Folder with a built site to serve next to the RPC routes. */
   site?: string;
+  /** Vite's `base`, when the site isn't at the root of its address. @default "/" */
+  base?: string;
   /** Decides who may call what. Without it, anyone may call everything. */
   server?: BlazeServer;
 }
@@ -23,7 +25,7 @@ export interface AppOptions {
  * Assemble the BlazeFW server app. Pure — no listening socket, no env
  * reads beyond NODE_ENV gating — so tests can call `app.request()` directly.
  */
-export function createApp({ demo = true, site: dir, server }: AppOptions = {}): Hono<RequestIdEnv> {
+export function createApp({ demo = true, site: dir, base, server }: AppOptions = {}): Hono<RequestIdEnv> {
   if (server !== undefined && !isBlazeServer(server)) {
     throw new TypeError(
       "[blazefw] the default export of blazefw.server.ts must be what defineServer() returns",
@@ -63,7 +65,7 @@ export function createApp({ demo = true, site: dir, server }: AppOptions = {}): 
     });
   }
 
-  if (dir) app.route("/", site(dir));
+  if (dir) app.route("/", site(dir, base));
 
   return app;
 }
