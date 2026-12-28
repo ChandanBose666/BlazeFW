@@ -104,11 +104,13 @@ export function UserCard({ userId }) {
 
 The compiler sees one file. For `import { db } from './db'` the plugin (`src/server-graph.ts`) reads `./db` and what that imports, and passes the compiler the names that lead to server code. A package counts as server code when it is on the list in `src/server-modules.ts`, or when its browser build still loads a builtin with no browser equivalent (`net`, `fs`, `tls`, ...).
 
-An ordinary file is never split. If the browser needs part of a file that also uses a server package, the build stops and names the file. A secret typed into a file that shows no sign of being server code is not caught; the repository README lists what is and isn't covered.
+An ordinary file is never split. If the browser needs part of a file that also uses a server package or reads `process.env`, the build stops and names the file. A secret typed into a file that shows no sign of being server code is not caught; the repository README lists what is and isn't covered.
 
 ## Production
 
 `vite build` writes the site, and `vite build --ssr` a Node server for the functions it calls. See "Running a built app" in the `@blazefw/server` README. An app that passes its own entry to `--ssr` is left alone.
+
+The server for calls, and `vite dev`, load a `.blazefw` file without its components, so a package that needs `window` can't stop them. An app that renders on a server of its own (its own `--ssr` entry, or `appType: "custom"`) gets the components as well.
 
 ## HMR
 

@@ -131,12 +131,15 @@ compiler which names lead to server code.
 - a server package is one on the built-in list, or one whose browser build still
   loads something like `net` or `fs`. Add or remove packages with
   `blazefw({ packages: { server: [...], browser: [...] } })`
+- the same code in source maps, which hold the browser half only, and in web
+  workers
 
 **What stops the build**
 
 - a component that uses server code itself
-- an ordinary file that the browser needs and that also uses a server package.
-  Move the browser half to a file of its own
+- an ordinary file that the browser needs and that also uses a server package or
+  reads `process.env`. Move the browser half to a file of its own. Variables that
+  your Vite config replaces with `define` are fine
 
 **What is not caught**
 
@@ -145,9 +148,10 @@ compiler which names lead to server code.
   other. Read secrets from `process.env`
 - a function that needs no server resource but should not be public, such as a
   pricing rule. It counts as shared code and is sent to the browser
-- files your entry point loads without a `.blazefw` file in between. There a
-  server package stops the build, but `process.env` with a hard-coded fallback
-  next to it does not
+- an exported function that only calls another exported server function. Both
+  sides can run it, so its text is sent to the browser: with an exported
+  `query(sql)`, the SQL in `getUser` is public, and so is `query` itself. Don't
+  export helpers like that one
 
 ### Server Triggers (detected by `SecretScanner`)
 
@@ -906,11 +910,13 @@ pnpm dev
 **Run tests for individual packages:**
 
 ```bash
-cd packages/compiler  && cargo test   # Rust slicer + a11y scanner  (73 tests)
+cd packages/compiler  && cargo test   # Rust slicer + a11y scanner  (89 tests)
+cd packages/vite-plugin && pnpm test  # Vite plugin                 (37 tests)
+cd packages/server    && pnpm test    # HTTP server                 (24 tests)
 cd packages/crdt      && cargo test   # CRDT WASM bridge            (12 tests)
 cd packages/web       && pnpm test    # Web renderer                (33 tests)
 cd packages/email     && pnpm test    # Email renderer              (52 tests)
-cd packages/core      && pnpm test    # useSync hook + loader       (27 tests)
+cd packages/core      && pnpm test    # useSync hook + loader       (32 tests)
 cd packages/sync-server && pnpm test  # WebSocket sync server       (23 tests)
 cd packages/sidecar   && pnpm test    # Sidecar Worker              (49 tests)
 cd packages/inspector && pnpm test    # BlazeFW Inspector           (59 tests)
