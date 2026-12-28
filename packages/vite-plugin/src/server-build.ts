@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import type { UserConfig } from "vite";
@@ -62,10 +63,58 @@ const toUrlPath = (path: string) => path.split(sep).join("/");
 
 const listPath = (cacheDir: string) => join(cacheDir, "blazefw", "endpoints.json");
 
-export function writeEndpoints(cacheDir: string, root: string, endpoints: Iterable<Endpoint>) {
-  const list = [...endpoints].map(({ file, fn }) => ({ file: toUrlPath(relative(root, file)), fn }));
+/** What the browser build leaves for the server build. */
+interface List {
+  endpoints: Endpoint[];
+  /** The app's own files in the site, and what was in them. */
+  sources: Record<string, string>;
+}
+
+const digest = (file: string) => createHash("sha256").update(readFileSync(file)).digest("base64url");
+
+export function writeEndpoints(
+  cacheDir: string,
+  root: string,
+  endpoints: Iterable<Endpoint>,
+  files: Iterable<string>,
+) {
+  const local = (file: string) => toUrlPath(relative(root, file));
+  const list: List = {
+    endpoints: [...endpoints].map(({ file, fn }) => ({ file: local(file), fn })),
+    sources: Object.fromEntries([...files].map((file) => [local(file), digest(file)])),
+  };
   mkdirSync(dirname(listPath(cacheDir)), { recursive: true });
   writeFileSync(listPath(cacheDir), JSON.stringify(list, null, 2));
+}
+
+/** `undefined` when there is none, or an older version of this plugin wrote it. */
+function readList(cacheDir: string): List | undefined {
+  if (!existsSync(listPath(cacheDir))) return undefined;
+  const list = JSON.parse(readFileSync(listPath(cacheDir), "utf8")) as List | Endpoint[];
+  return Array.isArray(list) ? undefined : list;
+}
+
+/** Files of the site that aren't what they were when the list was written. */
+function changedSince(list: List, root: string): string[] {
+  return Object.entries(list.sources)
+    .filter(([file, was]) => !existsSync(resolve(root, file)) || digest(resolve(root, file)) !== was)
+    .map(([file]) => file);
+}
+
+/**
+ * Server functions of one file that the list knows in another shape, or not at
+ * all. The server would check the arguments of the old one.
+ */
+export function outdated(
+  cacheDir: string,
+  root: string,
+  file: string,
+  functions: readonly RpcFunction[],
+): string[] {
+  const listed = (readList(cacheDir)?.endpoints ?? []).filter((e) => resolve(root, e.file) === resolve(file));
+  const shape = (fns: readonly RpcFunction[]) => new Map(fns.map((fn) => [fn.name, JSON.stringify(fn)]));
+  const [then, now] = [shape(listed.map((e) => e.fn)), shape(functions)];
+  return [...new Set([...then.keys(), ...now.keys()])].filter((name) => then.get(name) !== now.get(name));
 }
 
 /** What someone should know before this server is reachable: who may call, and what isn't checked. */
@@ -87,19 +136,26 @@ export function serverNotes(root: string, endpoints: readonly Endpoint[]): strin
 
 /** The server's entry module, or an error message. */
 export function serverEntry(
-  config: { root: string; cacheDir: string; build: { outDir: string } },
+  config: { root: string; cacheDir: string; base: string; build: { outDir: string } },
 ): { code: string; notes: string[] } | { error: string } {
-  if (!existsSync(listPath(config.cacheDir))) {
+  const list = readList(config.cacheDir);
+  if (!list) {
     return { error: "run `vite build` before `vite build --ssr`: it finds out which functions the site calls." };
   }
-  const endpoints = JSON.parse(readFileSync(listPath(config.cacheDir), "utf8")) as Endpoint[];
+  const { endpoints } = list;
+  const changed = changedSince(list, config.root);
   const files = [...new Set(endpoints.map((e) => e.file))];
   const outDir = resolve(config.root, config.build.outDir);
   const guard = findServerFile(config.root);
   if ("error" in guard) return guard;
   const site = toUrlPath(relative(outDir, outDir.replace(/-server$/, "")));
   return {
-    notes: serverNotes(config.root, endpoints),
+    notes: [
+      ...serverNotes(config.root, endpoints),
+      ...(changed.length > 0
+        ? [`changed since the last \`vite build\`: ${changed.join(", ")}. Run that again as well, or the site stays old and calls to anything new fail.`]
+        : []),
+    ],
     code: [
       `import { registerServerFn, start } from "@blazefw/server";`,
       `import { fileURLToPath } from "node:url";`,
@@ -115,7 +171,7 @@ export function serverEntry(
         const params = fn.params.map(({ unchecked: _, ...param }) => param);
         return `registerServerFn(${name}, pick(m${files.indexOf(file)}, ${name}), ${JSON.stringify(params)});`;
       }),
-      `start({ demo: false, ${guard.file ? "server: guard.default ?? null, " : ""}site: fileURLToPath(new URL(${JSON.stringify(site)}, import.meta.url)) });`,
+      `start({ demo: false, ${guard.file ? "server: guard.default ?? null, " : ""}site: fileURLToPath(new URL(${JSON.stringify(site)}, import.meta.url)), base: ${JSON.stringify(config.base)} });`,
     ].join("\n"),
   };
 }

@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, isAbsolute, join, parse } from "node:path";
-import { analyzeSource, type Analysis, type ServerImport } from "./bridge.js";
+import { analyzeSource, sliceSource, type Analysis, type ServerImport } from "./bridge.js";
 import { isServerModule, matchesPackage } from "./server-modules.js";
 
 /**
@@ -57,6 +57,7 @@ interface AppFile {
 export class ServerGraph {
   private readonly packages = new Map<string, Promise<boolean>>();
   private readonly analyses = new Map<string, Promise<Analysis>>();
+  private readonly calls = new Map<string, Promise<string[]>>();
 
   private readonly resolve: Resolve;
 
@@ -129,6 +130,62 @@ export class ServerGraph {
     };
   }
 
+  /**
+   * The imports of `file` that call server functions of another .blazefw file,
+   * directly or through ordinary files, and every file read to find out.
+   */
+  async callImports(
+    file: string,
+    code: string,
+    resolveWithPlugins?: Resolve,
+  ): Promise<{ known: ServerImport[]; files: string[] }> {
+    const files = new Set<string>();
+    const done = new Map<string, string[]>();
+
+    const hints = async (path: string, text: string): Promise<ServerImport[]> => {
+      const found: ServerImport[] = [];
+      for (const source of (await this.analyze(text, [])).imports) {
+        // Asking Vite about these makes it warn that browsers don't have them.
+        if (isServerModule(source)) continue;
+        const target = await this.locate(source, path, resolveWithPlugins);
+        if (!target || IN_NODE_MODULES.test(target)) continue;
+        const names = await exportsOf(target);
+        if (names.length > 0) found.push({ source, names: names.includes("*") ? null : names, calls: true });
+      }
+      return found;
+    };
+    const exportsOf = async (path: string): Promise<string[]> => {
+      const known = done.get(path);
+      if (known) return known;
+      // Files may import each other in a circle. The second visit adds nothing.
+      done.set(path, []);
+      const names = await read(path);
+      done.set(path, names);
+      return names;
+    };
+    const read = async (path: string): Promise<string[]> => {
+      files.add(path);
+      const text = this.hideConstants(readFileSync(path, "utf8"));
+      const calls = await hints(path, text);
+      if (!this.isSliced(path)) {
+        // Whatever uses such a function leads to it, as with server code.
+        const plain = calls.map(({ source, names }) => ({ source, names }));
+        return calls.length > 0 ? (await this.analyze(text, plain)).server_exports : [];
+      }
+      const { known } = await this.serverImports(path, text, resolveWithPlugins);
+      const key = JSON.stringify([text, known, calls]);
+      let result = this.calls.get(key);
+      if (!result) {
+        // What is wrong with that file is reported when it is its turn.
+        result = sliceSource(text, [...known, ...calls]).then((r) => r.calls, () => []);
+        this.calls.set(key, result);
+      }
+      return result;
+    };
+    done.set(file, []);
+    return { known: await hints(file, code), files: [...files] };
+  }
+
   /** Does this package only work on a server? `false` for the app's own files. */
   async isServerPackage(source: string, importer: string): Promise<boolean> {
     return (await this.follow(source, importer)) === null;
@@ -142,17 +199,25 @@ export class ServerGraph {
   ): Promise<string | null | undefined> {
     if (matchesPackage(source, this.options.browser ?? [])) return undefined;
     if (isServerModule(source) || matchesPackage(source, this.options.server ?? [])) return null;
+    const path = await this.locate(source, importer, resolveWithPlugins);
+    if (!path) return undefined;
+    if (IN_NODE_MODULES.test(path)) return (await this.isServerEntry(path)) ? null : undefined;
+    // Another .blazefw file is split as well: importing it only brings stubs.
+    return this.isSliced(path) ? undefined : path;
+  }
+
+  /** The source file that an import leads to. */
+  private async locate(
+    source: string,
+    importer: string,
+    resolveWithPlugins?: Resolve,
+  ): Promise<string | undefined> {
     // Vite's own resolver knows `resolve.alias`, but not what a plugin such as
     // vite-tsconfig-paths adds.
     const id =
       (await this.resolve(source, importer)) ?? (await resolveWithPlugins?.(source, importer));
     const path = id?.split("?")[0];
-    if (!path || !isAbsolute(path) || !SOURCE_FILE.test(path) || !existsSync(path)) {
-      return undefined;
-    }
-    if (IN_NODE_MODULES.test(path)) return (await this.isServerEntry(path)) ? null : undefined;
-    // Another .blazefw file is split as well: importing it only brings stubs.
-    return this.isSliced(path) ? undefined : path;
+    return path && isAbsolute(path) && SOURCE_FILE.test(path) && existsSync(path) ? path : undefined;
   }
 
   /**

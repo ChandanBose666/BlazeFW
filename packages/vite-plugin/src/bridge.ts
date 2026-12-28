@@ -18,6 +18,10 @@ export interface SliceResult {
   rpc: RpcFunction[];
   /** Accessibility problems found in the file's JSX. */
   violations: { rule: string; wcag: string; message: string; element: string }[];
+  /** Exported names that lead to a server function; `*` when they can't be told apart. */
+  calls: string[];
+  /** Exported async functions that run in the browser, with all their text. */
+  browser_functions: string[];
 }
 
 export interface RpcFunction {
@@ -33,6 +37,8 @@ export interface ServerImport {
   names: string[] | null;
   /** Set for a package the app says is fine in the browser. */
   browser?: boolean;
+  /** Not server code itself: these exports call server functions of another .blazefw file. */
+  calls?: boolean;
 }
 
 /** What the compiler can tell about one ordinary file, without splitting it. */
