@@ -15,6 +15,8 @@ Surveyed read-only: `packages/compiler/src/` (slicer/transformer.rs),
 
 ### 1. What do the generated stubs actually call?
 
+*(True on the survey date. The compiler now emits the contract in section 2.)*
+
 **Nothing yet.** The transformer (`packages/compiler/src/slicer/transformer.rs`,
 `build_rpc_stub_body`) replaces a `BoundaryCrossing` function body with:
 
@@ -58,19 +60,39 @@ export async function getUser(id) {
 
 ### Compiler integration gaps
 
-- The compiler does not yet emit a fetch-based RPC stub (only the throwing
-  placeholder), so nothing client-side calls this server automatically.
-  `// TODO(phase1.5): emit real fetch stubs + generate registry from compiler manifest`
-- The vite-plugin defines no constant for the API prefix; when stub emission
-  lands, the prefix must be shared between compiler output and this server.
-- **Phase 4 fallback taken (2026-06-10):** because the generated client stub
-  throws instead of fetching, the demo round trip in `apps/web/src/main.ts`
-  calls the route manually via a hand-written `__blazefw_rpc(path, args)`
-  helper with the exact documented wire shape (`POST` + JSON args object,
-  raw JSON return). When the compiler emits real stubs, the demo helper
-  should be deleted and the generated code used instead. The demo app is
-  also vanilla TS (no React), so the "component" is a plain button — no
-  `.blazefw.tsx` file is routed through the slicer for this round trip.
+- The compiler emits the contract above, and its JSON output lists every
+  endpoint with its parameter names (`rpc`). The server half of a file exports
+  the matching functions as `__blazefw_functions`.
+- `vite dev` answers these calls itself, from `@blazefw/vite-plugin`.
+- In production, `vite build --ssr` builds an entry that registers them here
+  (see "Running a built app").
+- Requests must be `application/json` (415 otherwise) and at most 1 MB (413).
+  The first keeps pages on other sites from calling functions with a visitor's
+  cookies: browsers ask before sending JSON across origins, and this server
+  allows none.
+- **Missing:** arguments and callers are not checked. Every function in the
+  registry is public.
+- The demo in `apps/web/src/main.ts` still calls the route by hand and has no
+  `.blazefw.tsx` file.
+
+## Running a built app
+
+```bash
+vite build              # dist/: the site
+vite build --ssr        # dist-server/server.js: the functions it calls
+node dist-server/server.js
+```
+
+The second build needs `@blazefw/server` in the app's dependencies. The server
+answers the calls and serves `dist/`, with `index.html` for client-side routes.
+It reads `PORT` (default 3000). `server.mjs` is the name when `package.json`
+doesn't say `"type": "module"`.
+
+- Run both builds: the second uses a list that the first writes.
+- Packages stay external, so `node_modules` has to be there at run time.
+- **Every exported server function in a `.blazefw` file the site loads can be
+  called by anyone who can reach the server.** Check inside the function who is
+  asking and what they sent.
 
 ## Running in dev
 

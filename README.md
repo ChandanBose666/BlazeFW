@@ -75,9 +75,9 @@ Given a single mixed file:
 ```tsx
 // components/UserDashboard.blazefw.tsx
 
-import { db } from './db';                    // ← server trigger (DB import)
+import { db } from './db';                    // ← server trigger: ./db opens the database
 
-export async function getUser(id: string) {   // classified: ServerOnly
+export async function getUser(id: string) {   // called by UserCard: BoundaryCrossing
   return db.user.findUnique({ where: { id } });
 }
 
@@ -89,22 +89,22 @@ export function UserCard({ userId }: { userId: string }) {
 
 The compiler produces two outputs automatically:
 
-**`.blazefw/UserDashboard.server.js`** — contains `getUser`, strips `UserCard`
+**The server half** contains `getUser` and strips `UserCard`.
 
-**`.blazefw/UserDashboard.client.js`** — contains `UserCard`, replaces `getUser` with an RPC stub. The target form of that stub is:
+**The browser half** contains `UserCard` and replaces `getUser` with a call to the server:
 
 ```ts
-// Target wire contract — emitted in Phase 1.5, never written by hand
-export async function getUser(id: string) {
+export async function getUser(id) {
   return __blazefw_rpc('/api/__blazefw/getUser', { id });
 }
 ```
 
-> **Honest status:** bundle slicing (classifier + transformer) is complete and
-> tested, and `@blazefw/server` answers `POST /api/__blazefw/:fnName` today.
-> The compiler currently emits a *placeholder* stub rather than the fetch call
-> above — stub emission and registry auto-generation are Phase 1.5 (see
-> `packages/server/README.md`, "Compiler integration gaps").
+> **Honest status:** the compiler emits this call, and `vite dev` answers it by
+> running the server half. For production, `vite build --ssr` after `vite build`
+> writes `dist-server/server.js`, which answers the calls and serves the site
+> with `@blazefw/server` (see `packages/server/README.md`, "Running a built
+> app"). It does not check who is calling: every exported server function is
+> public.
 
 ### Classification System
 
@@ -112,22 +112,56 @@ The Rust `Classifier` runs two passes over every declaration in the file:
 
 | DeclKind | Meaning | Example trigger |
 |---|---|---|
-| `ServerOnly` | Uses server resources | `process.env`, DB imports, `node:*` modules |
+| `ServerOnly` | Uses server resources, or a value built from them | `process.env`, DB imports, `node:*` modules |
 | `ClientOnly` | Uses browser APIs | `window`, `document`, `localStorage` |
 | `Shared` | Pure logic, safe anywhere | Math, string utilities |
 | `BoundaryCrossing` | Server fn called from client | Generates RPC stub automatically |
 | `Mixed` | Both triggers in same fn | Flagged as a compile error |
 
+The compiler reads one file at a time, so for `./db` the Vite plugin looks ahead:
+it follows that import through your own files and into packages, and tells the
+compiler which names lead to server code.
+
+**What stays out of the browser**
+
+- a function in a `.blazefw` file that uses `process`, a `node:*` module or a
+  server package, and the values and imports only it needs
+- anything it imports from your own files that does the same, however many files
+  away, through index files, default and namespace imports
+- a server package is one on the built-in list, or one whose browser build still
+  loads something like `net` or `fs`. Add or remove packages with
+  `blazefw({ packages: { server: [...], browser: [...] } })`
+- the same code in source maps, which hold the browser half only, and in web
+  workers
+
+**What stops the build**
+
+- a component that uses server code itself
+- an ordinary file that the browser needs and that also uses a server package or
+  reads `process.env`. Move the browser half to a file of its own. Variables that
+  your Vite config replaces with `define` are fine
+
+**What is not caught**
+
+- a secret typed straight into a file that shows no sign of being server code:
+  `export const apiKey = "sk_live_..."`. Nothing sets that string apart from any
+  other. Read secrets from `process.env`
+- a function that needs no server resource but should not be public, such as a
+  pricing rule. It counts as shared code and is sent to the browser
+- an exported function that only calls another exported server function. Both
+  sides can run it, so its text is sent to the browser: with an exported
+  `query(sql)`, the SQL in `getUser` is public, and so is `query` itself. Don't
+  export helpers like that one
+
 ### Server Triggers (detected by `SecretScanner`)
 
-- `process.env.*` — environment variable access
+- `process` — environment variable access (`process.env.NODE_ENV` is allowed anywhere)
 - Database imports: `prisma`, `drizzle`, `mongoose`, `pg`, `mysql2`, `better-sqlite3`, and more
 - Node.js protocol imports: `node:fs`, `node:crypto`, etc.
 
 ### Client Triggers (detected by `CapabilityScanner`)
 
 - Browser globals: `window`, `document`, `localStorage`, `sessionStorage`, `navigator`, `location`
-- DOM event APIs, `fetch` in browser context
 
 ### Vite Plugin
 
@@ -761,7 +795,7 @@ The generated project includes:
 
 - `vite.config.ts` wired to `@blazefw/vite-plugin`
 - `src/App.blazefw.tsx` — a Dashboard component using semantic primitives, showing a live counter and cards for each active pillar
-- Per-feature template files (`sync-server.ts`, `sidecar-init.ts`, `SnapshotWrapper.tsx`, `a11y-setup.tsx`, etc.)
+- Per-feature template files (`sync-server.js`, `sidecar-init.ts`, `SnapshotWrapper.tsx`, `a11y-setup.tsx`, etc.)
 - A `package.json` with exactly the deps needed for the chosen features — nothing extra
 
 ### Adding a pillar later
@@ -876,17 +910,19 @@ pnpm dev
 **Run tests for individual packages:**
 
 ```bash
-cd packages/compiler  && cargo test   # Rust slicer + a11y scanner  (44 tests)
+cd packages/compiler  && cargo test   # Rust slicer + a11y scanner  (89 tests)
+cd packages/vite-plugin && pnpm test  # Vite plugin                 (39 tests)
+cd packages/server    && pnpm test    # HTTP server                 (24 tests)
 cd packages/crdt      && cargo test   # CRDT WASM bridge            (12 tests)
 cd packages/web       && pnpm test    # Web renderer                (33 tests)
 cd packages/email     && pnpm test    # Email renderer              (52 tests)
-cd packages/core      && pnpm test    # useSync hook + loader       (23 tests)
+cd packages/core      && pnpm test    # useSync hook + loader       (32 tests)
 cd packages/sync-server && pnpm test  # WebSocket sync server       (23 tests)
 cd packages/sidecar   && pnpm test    # Sidecar Worker              (49 tests)
 cd packages/inspector && pnpm test    # BlazeFW Inspector           (59 tests)
 cd packages/snapshot  && pnpm test    # Snapshot Boundary           (39 tests)
 cd packages/a11y      && pnpm test    # Accessibility Layer         (124 tests)
-cd packages/create-blazefw && pnpm test  # Scaffolder                (12 tests)
+cd packages/create-blazefw && pnpm test  # Scaffolder                (14 tests)
 ```
 
 > **Windows note:** `cargo` is not on Git Bash's PATH by default. Either run Rust commands in Windows CMD, or add `export PATH="/c/Users/$USER/.cargo/bin:$PATH"` to your `~/.bashrc`.

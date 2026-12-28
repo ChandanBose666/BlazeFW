@@ -29,8 +29,21 @@
   ],
   "rewrites": [
     {
+      "source": "/api/__blazefw/:fnName",
+      "destination": "/api/rpc"
+    },
+    {
+      "source": "/api/__ultimate/:fnName",
+      "destination": "/api/rpc"
+    },
+    {
       "source": "/((?!api/).*)",
       "destination": "/index.html"
     }
-  ]
+  ],
+  "functions": {
+    "api/rpc.ts": {
+      "includeFiles": "packages/server/package.json"
+    }
+  }
 }

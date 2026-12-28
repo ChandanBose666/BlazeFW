@@ -158,7 +158,10 @@ impl AccessibilityScanner {
     fn check_input(&mut self, el: &JSXOpeningElement, raw: &str) {
         let has_label = Self::has_attr(el, "aria-label")
             || Self::has_attr(el, "aria-labelledby")
-            || Self::has_attr(el, "id");
+            || Self::has_attr(el, "id")
+            // The <Input> primitive renders both of these as aria-label.
+            || (raw == "Input"
+                && (Self::has_attr(el, "label") || Self::has_attr(el, "fieldLabel")));
         if !has_label {
             self.violations.push(AccessibilityViolation::new(
                 "missing-input-label",
@@ -251,7 +254,8 @@ impl Visit for AccessibilityScanner {
             // BlazeFW <Action> primitive — 4.1.2 Name, role, value
             "action" => {
                 let has_label = Self::has_attr(opening, "aria-label")
-                    || Self::has_attr(opening, "aria-labelledby");
+                    || Self::has_attr(opening, "aria-labelledby")
+                    || Self::has_attr(opening, "label");
                 if !has_label && !children_have_visible_text(&el.children) {
                     self.violations.push(AccessibilityViolation::new(
                         "unlabeled-action",
@@ -264,11 +268,6 @@ impl Visit for AccessibilityScanner {
             }
 
             _ => {}
-        }
-
-        // BlazeFW <Input> primitive (capital I, distinct from <input>).
-        if raw == "Input" {
-            self.check_input(opening, "Input");
         }
 
         el.visit_children_with(self);
@@ -512,5 +511,22 @@ mod tests {
             "#,
         );
         assert!(!s.has_violations(), "unexpected violations: {:?}", s.violations);
+    }
+
+    #[test]
+    fn primitives_are_labelled_by_their_own_props() {
+        for src in [
+            r#"const a = <Action label="Close dialog" />;"#,
+            r#"const a = <Input label="Email" />;"#,
+            r#"const a = <Input fieldLabel="Email" />;"#,
+        ] {
+            assert!(scan(src).violations.is_empty(), "{src}");
+        }
+        assert!(has_rule(&scan(r#"const a = <input label="Email" />;"#), "missing-input-label"));
+    }
+
+    #[test]
+    fn an_unlabelled_input_primitive_is_reported_once() {
+        assert_eq!(scan(r#"const a = <Input />;"#).violations.len(), 1);
     }
 }

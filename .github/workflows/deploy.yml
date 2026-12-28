@@ -96,7 +96,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22 # the sync server's tests need Node's own WebSocket
           cache: 'pnpm'
 
       - uses: dtolnay/rust-toolchain@stable
@@ -118,6 +118,9 @@ jobs:
 
       - name: Compiler unit tests (cargo)
         run: cargo test --manifest-path packages/compiler/Cargo.toml
+
+      - name: JS unit tests (needs the native compiler)
+        run: pnpm test
 
       - name: Build the compiler WASM (the published-consumer path)
         run: pnpm --filter @blazefw/compiler build:wasm

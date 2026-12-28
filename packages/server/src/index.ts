@@ -1,14 +1,19 @@
 import { serve } from "@hono/node-server";
 import { pathToFileURL } from "node:url";
-import { createApp } from "./app.js";
+import { createApp, type AppOptions } from "./app.js";
 
-export { createApp } from "./app.js";
-export { registerServerFn, getServerFn, type ServerFn } from "./rpc/registry.js";
+export { createApp, type AppOptions } from "./app.js";
+export {
+  registerServerFn,
+  getServerFn,
+  type ServerFn,
+  type ServerFnParam,
+} from "./rpc/registry.js";
 
 /** Start the HTTP server. Reads PORT from env (default 3000). */
-export function start(): void {
+export function start(options?: AppOptions): void {
   const port = Number(process.env.PORT ?? 3000);
-  const app = createApp();
+  const app = createApp(options);
 
   serve({ fetch: app.fetch, port }, (info) => {
     console.log(

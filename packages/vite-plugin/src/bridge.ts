@@ -11,6 +11,35 @@ const require = createRequire(import.meta.url);
 export interface SliceResult {
   server_js: string;
   client_js: string;
+  /** The server half without the components, for a server that only answers calls. */
+  functions_js: string;
+  /** Functions the client bundle calls over the network. */
+  rpc: RpcFunction[];
+  /** Accessibility problems found in the file's JSX. */
+  violations: { rule: string; wcag: string; message: string; element: string }[];
+}
+
+export interface RpcFunction {
+  name: string;
+  params: { name: string; rest: boolean }[];
+}
+
+/** An import that leads to server code, as the compiler is told about it. */
+export interface ServerImport {
+  /** As written in the file: `./db`. */
+  source: string;
+  /** The exports that carry server code, or `null` for all of them. */
+  names: string[] | null;
+  /** Set for a package the app says is fine in the browser. */
+  browser?: boolean;
+}
+
+/** What the compiler can tell about one ordinary file, without splitting it. */
+export interface Analysis {
+  imports: string[];
+  /** Exports that carry server code; `*` when they can't be told apart. */
+  server_exports: string[];
+  has_server_code: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -71,18 +100,22 @@ function findBinaryPath(): string | null {
 // WASM fallback
 // ---------------------------------------------------------------------------
 
-/** Cached WASM compile function once loaded. */
-let _wasmCompile: ((src: string) => Promise<SliceResult>) | null = null;
+interface WasmCompiler {
+  compile(source: string, serverImports: ServerImport[]): Promise<SliceResult>;
+  analyze(source: string, serverImports: ServerImport[]): Promise<Analysis>;
+}
 
-async function loadWasm(): Promise<(src: string) => Promise<SliceResult>> {
-  if (_wasmCompile) return _wasmCompile;
+/** Cached WASM build once loaded. */
+let _wasm: WasmCompiler | null = null;
+
+async function loadWasm(): Promise<WasmCompiler> {
+  if (_wasm) return _wasm;
   try {
     // `require.resolve` returns a filesystem path; on Windows `import()` needs a
     // file:// URL, not a bare `C:\...` path (ERR_UNSUPPORTED_ESM_URL_SCHEME).
     const wasmEntry = pathToFileURL(require.resolve("@blazefw/compiler/wasm")).href;
-    const mod = await import(wasmEntry);
-    _wasmCompile = mod.compile as (src: string) => Promise<SliceResult>;
-    return _wasmCompile;
+    _wasm = (await import(wasmEntry)) as WasmCompiler;
+    return _wasm;
   } catch (cause) {
     throw new Error(
       "[blazefw] No compiler available — could not load the @blazefw/compiler WASM build.\n" +
@@ -102,18 +135,47 @@ async function loadWasm(): Promise<(src: string) => Promise<SliceResult>> {
 /**
  * Slices a JS/TS (`.blazefw.tsx`) source string into server + client bundles.
  *
+ * `serverImports` names the imports that lead to server code in other files,
+ * which the source alone can't show.
+ */
+export function sliceSource(
+  source: string,
+  serverImports: ServerImport[] = [],
+): Promise<SliceResult> {
+  return runCompiler("compile", source, serverImports);
+}
+
+/** Reports what an ordinary file imports and which of its exports are server code. */
+export function analyzeSource(
+  source: string,
+  serverImports: ServerImport[] = [],
+): Promise<Analysis> {
+  return runCompiler("analyze", source, serverImports);
+}
+
+/**
  * Tries the native Rust binary first (fast, local dev with Rust installed).
  * Falls back to the WASM build that ships with `@blazefw/compiler` otherwise.
  */
-export async function sliceSource(source: string): Promise<SliceResult> {
+async function runCompiler<M extends keyof WasmCompiler>(
+  mode: M,
+  source: string,
+  serverImports: ServerImport[],
+): Promise<Awaited<ReturnType<WasmCompiler[M]>>> {
+  type Result = Awaited<ReturnType<WasmCompiler[M]>>;
   const bin = findBinaryPath();
 
   if (bin) {
     // --- Native path ---
-    const result = spawnSync(bin, [], {
+    const args = [
+      ...(mode === "analyze" ? ["--analyze"] : []),
+      ...(serverImports.length > 0 ? ["--server-imports", JSON.stringify(serverImports)] : []),
+    ];
+    const result = spawnSync(bin, args, {
       input: source,
       encoding: "utf8",
       timeout: 10_000,
+      maxBuffer: 64 * 1024 * 1024,
     });
 
     if (result.error) {
@@ -121,17 +183,25 @@ export async function sliceSource(source: string): Promise<SliceResult> {
     }
     if (result.status !== 0) {
       throw new Error(
-        `[blazefw] Compiler exited with code ${result.status}:\n${result.stderr ?? ""}`,
+        `[blazefw] ${(result.stderr || `compiler exited with code ${result.status}`)
+          .replace(/^blazefw-compiler: /, "")
+          .trim()}`,
       );
     }
     try {
-      return JSON.parse(result.stdout) as SliceResult;
+      return JSON.parse(result.stdout) as Result;
     } catch {
       throw new Error(`[blazefw] Compiler returned invalid JSON:\n${result.stdout}`);
     }
   }
 
   // --- WASM fallback path (no native binary / no Rust installed) ---
-  const wasmCompile = await loadWasm();
-  return wasmCompile(source);
+  const wasm = await loadWasm();
+  try {
+    return (await wasm[mode](source, serverImports)) as Result;
+  } catch (cause) {
+    // The WASM build throws a bare string, which Vite prints as "undefined".
+    if (typeof cause === "string") throw new Error(`[blazefw] ${cause}`);
+    throw cause;
+  }
 }

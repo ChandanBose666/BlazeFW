@@ -177,11 +177,6 @@ node scripts/scaffold-e2e.mjs
 
 ## Known limitations (document, not crashes)
 
-- **Module-level secret consts aren't tracked.** `const API_URL = process.env.X` *at
-  module scope* isn't flagged server-only — it can land in the client bundle (the value
-  is `undefined` there, but the code is wrong). Secrets used *inside a function body*
-  **are** detected and that function becomes an RPC stub on the client. Fixing this
-  needs data-flow analysis in the classifier.
-- The RPC stubber rewrites `function` declarations only — not `export const f = async () => {}`
-  arrow functions.
+- **A secret typed into an ordinary file isn't recognised** unless the file also shows
+  a sign of being server code. The repository README lists what is and isn't covered.
 - The slicer emits no source maps yet (pending SWC codegen source-map support).

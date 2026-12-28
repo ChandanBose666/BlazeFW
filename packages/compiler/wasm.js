@@ -31,11 +31,23 @@ async function load() {
 /**
  * Slice a JS/TS source string into server and client bundles.
  *
- * @param {string} source  Raw source code of the .ultimate.tsx file
+ * @param {string} source  Raw source code of the .blazefw.tsx file
+ * @param {{ source: string, names: string[] | null }[]} [serverImports]
+ *   Imports known to lead to server code; `names: null` means all of them.
  * @returns {Promise<{ server_js: string, client_js: string }>}
  */
-export async function compile(source) {
+export async function compile(source, serverImports = []) {
   const mod = await load()
-  const json = mod.compile(source)
-  return JSON.parse(json)
+  return JSON.parse(mod.compile(source, JSON.stringify(serverImports)))
+}
+
+/**
+ * Report what an ordinary file imports and which of its exports are server code.
+ *
+ * @param {string} source
+ * @param {{ source: string, names: string[] | null }[]} [serverImports]
+ */
+export async function analyze(source, serverImports = []) {
+  const mod = await load()
+  return JSON.parse(mod.analyze(source, JSON.stringify(serverImports)))
 }

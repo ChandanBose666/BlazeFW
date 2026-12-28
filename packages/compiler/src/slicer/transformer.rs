@@ -1,11 +1,15 @@
 use std::collections::HashSet;
 use std::path::Path;
-use swc_core::common::{FileName, SourceMap, sync::Lrc, DUMMY_SP};
+use swc_core::common::{BytePos, FileName, SourceMap, sync::Lrc, DUMMY_SP};
 use swc_core::ecma::ast::*;
 use swc_core::ecma::codegen::{Config, Emitter, text_writer::JsWriter};
 use swc_core::ecma::parser::{lexer::Lexer, Parser, StringInput, Syntax, TsSyntax};
-use swc_core::ecma::visit::{VisitMut, VisitMutWith};
-use super::classifier::{Classifier, DeclKind, module_item_name};
+use swc_core::ecma::visit::{Visit, VisitMut, VisitMutWith, VisitWith};
+use super::classifier::{
+    export_name, is_reexport, unwrap_expr, Classifier, DeclKind, ItemInfo, ServerImport, ServerImports,
+};
+use crate::accessibility_scanner::{AccessibilityScanner, AccessibilityViolation};
+use crate::secret_scanner::{literal_specifier, str_value};
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -36,9 +40,41 @@ pub struct SliceResult {
     /// JavaScript for the client bundle — no server secrets,
     /// BoundaryCrossing functions replaced with RPC stubs.
     pub client_js: String,
+    /// The part of `server_js` that a server answering calls needs: no components.
+    pub functions_js: String,
+    /// Functions the client bundle calls over the network, in source order.
+    pub rpc: Vec<RpcFunction>,
+    /// Accessibility problems found in the file's JSX.
+    pub violations: Vec<AccessibilityViolation>,
+}
+
+/// One endpoint: `POST /api/__blazefw/<name>` with a JSON object of named args.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct RpcFunction {
+    pub name: String,
+    pub params: Vec<RpcParam>,
+}
+
+/// How a named argument maps back to a position in the real function.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct RpcParam {
+    pub name: String,
+    /// `...ids`: the value is an array to spread.
+    pub rest: bool,
 }
 
 impl SliceResult {
+    /// The JSON contract shared by the CLI binary and the WASM build.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "server_js": self.server_js,
+            "client_js": self.client_js,
+            "functions_js": self.functions_js,
+            "rpc": self.rpc,
+            "violations": self.violations,
+        })
+    }
+
     /// Write both outputs to `<dir>/module.server.js` and `<dir>/module.client.js`.
     pub fn write_to_dir(&self, dir: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
@@ -49,62 +85,449 @@ impl SliceResult {
 }
 
 // ---------------------------------------------------------------------------
-// Internal: VisitMut that replaces BoundaryCrossing fn bodies with RPC stubs
+// Internal: RPC stubs
 // ---------------------------------------------------------------------------
-
-struct RpcStubber {
-    boundary_names: HashSet<String>,
-}
-
-impl VisitMut for RpcStubber {
-    fn visit_mut_fn_decl(&mut self, n: &mut FnDecl) {
-        let name = n.ident.sym.as_ref().to_string();
-        if self.boundary_names.contains(&name) {
-            n.function.body = Some(build_rpc_stub_body(&name));
-        }
-        // Do NOT recurse — we only touch top-level fn decls
-    }
-}
 
 /// Builds:
 /// ```js
 /// {
-///   throw new Error("__blazefw_rpc: 'name' is a server function. Initialize the BlazeFW runtime.");
+///   return __blazefw_rpc("/api/__blazefw/getUser", { id: id });
 /// }
 /// ```
-fn build_rpc_stub_body(name: &str) -> BlockStmt {
-    let msg = format!(
-        "__blazefw_rpc: '{}' is a server function. Initialize the BlazeFW runtime.",
-        name
-    );
-
-    let error_ident = Box::new(Expr::Ident(Ident::new("Error".into(), DUMMY_SP, Default::default())));
-
-    let msg_arg = ExprOrSpread {
-        spread: None,
-        expr: Box::new(Expr::Lit(Lit::Str(Str {
-            span: DUMMY_SP,
-            value: msg.into(),
-            raw: None,
-        }))),
-    };
-
-    let throw_expr = Expr::New(NewExpr {
+fn build_rpc_body(f: &RpcFunction) -> BlockStmt {
+    let ident = |name: &str| Ident::new(name.into(), DUMMY_SP, Default::default());
+    let arg = |expr: Expr| ExprOrSpread { spread: None, expr: Box::new(expr) };
+    let path = Expr::Lit(Lit::Str(Str {
         span: DUMMY_SP,
-        callee: error_ident,
-        args: Some(vec![msg_arg]),
-        type_args: None,
-        ctxt: Default::default(),
+        value: format!("/api/__blazefw/{}", f.name).into(),
+        raw: None,
+    }));
+    let args = Expr::Object(ObjectLit {
+        span: DUMMY_SP,
+        props: f
+            .params
+            .iter()
+            .map(|p| {
+                PropOrSpread::Prop(Box::new(Prop::KeyValue(KeyValueProp {
+                    key: PropName::Ident(IdentName::new(p.name.as_str().into(), DUMMY_SP)),
+                    value: Box::new(Expr::Ident(ident(&p.name))),
+                })))
+            })
+            .collect(),
     });
-
     BlockStmt {
         span: DUMMY_SP,
-        stmts: vec![Stmt::Throw(ThrowStmt {
+        stmts: vec![Stmt::Return(ReturnStmt {
             span: DUMMY_SP,
-            arg: Box::new(throw_expr),
+            arg: Some(Box::new(Expr::Call(CallExpr {
+                span: DUMMY_SP,
+                callee: Callee::Expr(Box::new(Expr::Ident(ident("__blazefw_rpc")))),
+                args: vec![arg(path), arg(args)],
+                type_args: None,
+                ctxt: Default::default(),
+            }))),
         })],
         ctxt: Default::default(),
     }
+}
+
+/// Hands the server runtime every endpoint function, including private ones a
+/// component in the same file calls. An unnamed default export has no local
+/// name to list; it is reachable as `default`.
+fn server_functions_export(rpc: &[RpcFunction]) -> String {
+    let names: Vec<&str> = rpc
+        .iter()
+        .map(|f| f.name.as_str())
+        .filter(|n| *n != "default")
+        .collect();
+    if names.is_empty() {
+        return String::new();
+    }
+    format!("export const __blazefw_functions = {{ {} }};\n", names.join(", "))
+}
+
+/// Wire names for a parameter list. Default values stay on the server: an
+/// omitted argument is left out of the JSON, so the real function fills it in.
+fn rpc_params<'a>(pats: impl Iterator<Item = &'a Pat>) -> Vec<RpcParam> {
+    fn ident_name(pat: &Pat) -> Option<String> {
+        match pat {
+            Pat::Ident(b) => Some(b.id.sym.to_string()),
+            Pat::Assign(a) => ident_name(&a.left),
+            Pat::Rest(r) => ident_name(&r.arg),
+            _ => None,
+        }
+    }
+    pats.enumerate()
+        .map(|(i, pat)| RpcParam {
+            name: ident_name(pat).unwrap_or_else(|| format!("arg{i}")),
+            rest: matches!(pat, Pat::Rest(_)),
+        })
+        .collect()
+}
+
+fn param_pat(p: &RpcParam) -> Pat {
+    let binding = Pat::Ident(BindingIdent {
+        id: Ident::new(p.name.as_str().into(), DUMMY_SP, Default::default()),
+        type_ann: None,
+    });
+    if !p.rest {
+        return binding;
+    }
+    Pat::Rest(RestPat {
+        span: DUMMY_SP,
+        dot3_token: DUMMY_SP,
+        arg: Box::new(binding),
+        type_ann: None,
+    })
+}
+
+/// Swaps the body of the one function a server item declares for a stub, and
+/// records the endpoint it calls.
+struct Stubber<'a> {
+    item: &'a ItemInfo,
+    rpc: Option<RpcFunction>,
+}
+
+impl Stubber<'_> {
+    fn stub(&mut self, params: Vec<RpcParam>) -> (Vec<Pat>, BlockStmt) {
+        let f = RpcFunction { name: self.item.names[0].clone(), params };
+        let stub = (f.params.iter().map(param_pat).collect(), build_rpc_body(&f));
+        self.rpc = Some(f);
+        stub
+    }
+}
+
+impl VisitMut for Stubber<'_> {
+    fn visit_mut_function(&mut self, f: &mut Function) {
+        let (params, body) = self.stub(rpc_params(f.params.iter().map(|p| &p.pat)));
+        f.params = params
+            .into_iter()
+            .map(|pat| Param { span: DUMMY_SP, decorators: vec![], pat })
+            .collect();
+        f.is_async = true;
+        f.is_generator = false;
+        f.return_type = None;
+        f.type_params = None;
+        f.body = Some(body);
+    }
+
+    fn visit_mut_arrow_expr(&mut self, a: &mut ArrowExpr) {
+        let (params, body) = self.stub(rpc_params(a.params.iter()));
+        a.params = params;
+        a.is_async = true;
+        a.return_type = None;
+        a.type_params = None;
+        a.body = Box::new(BlockStmtOrExpr::BlockStmt(body));
+    }
+
+    // The declared type of `const f: Handler = ...` described the real function.
+    fn visit_mut_binding_ident(&mut self, b: &mut BindingIdent) {
+        b.type_ann = None;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal: slicing helpers
+// ---------------------------------------------------------------------------
+
+/// `export const a = 1, b = process.env.B` → one statement per name, so each
+/// can go to its own side.
+fn split_var_decls(module: &mut Module) {
+    let split = |v: &VarDecl| -> Vec<Box<VarDecl>> {
+        v.decls
+            .iter()
+            .map(|d| Box::new(VarDecl { decls: vec![d.clone()], ..v.clone() }))
+            .collect()
+    };
+    module.body = std::mem::take(&mut module.body)
+        .into_iter()
+        .flat_map(|item| match item {
+            ModuleItem::Stmt(Stmt::Decl(Decl::Var(v))) if v.decls.len() > 1 => split(&v)
+                .into_iter()
+                .map(|v| ModuleItem::Stmt(Stmt::Decl(Decl::Var(v))))
+                .collect(),
+            ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(ExportDecl {
+                span,
+                decl: Decl::Var(v),
+            })) if v.decls.len() > 1 => split(&v)
+                .into_iter()
+                .map(|v| {
+                    ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(ExportDecl {
+                        span,
+                        decl: Decl::Var(v),
+                    }))
+                })
+                .collect(),
+            other => vec![other],
+        })
+        .collect();
+}
+
+/// Removes names that no longer exist from `export { a, b }` and
+/// `export default a`. Returns `None` when nothing is left to export.
+fn without_exports(item: ModuleItem, gone: &HashSet<String>) -> Option<ModuleItem> {
+    match item {
+        ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(mut e)) if e.src.is_none() => {
+            let before = e.specifiers.len();
+            e.specifiers.retain(|s| match s {
+                ExportSpecifier::Named(n) => match &n.orig {
+                    ModuleExportName::Ident(i) => !gone.contains(i.sym.as_ref()),
+                    _ => true,
+                },
+                _ => true,
+            });
+            (before == 0 || !e.specifiers.is_empty())
+                .then_some(ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(e)))
+        }
+        ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultExpr(e)) => {
+            let dead = matches!(unwrap_expr(&e.expr), Expr::Ident(i) if gone.contains(i.sym.as_ref()));
+            (!dead).then_some(ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultExpr(e)))
+        }
+        other => Some(other),
+    }
+}
+
+/// Drops import bindings in `unused`. An import left with none goes entirely:
+/// keeping `import './db'` would still run that file in the browser.
+fn without_imports(item: ModuleItem, unused: &HashSet<String>) -> Option<ModuleItem> {
+    let ModuleItem::ModuleDecl(ModuleDecl::Import(mut i)) = item else { return Some(item) };
+    let before = i.specifiers.len();
+    i.specifiers.retain(|s| {
+        let local = match s {
+            ImportSpecifier::Named(n) => &n.local,
+            ImportSpecifier::Default(d) => &d.local,
+            ImportSpecifier::Namespace(n) => &n.local,
+        };
+        !unused.contains(local.sym.as_ref())
+    });
+    (before == 0 || !i.specifiers.is_empty())
+        .then_some(ModuleItem::ModuleDecl(ModuleDecl::Import(i)))
+}
+
+/// Client module: server functions become stubs, other server code goes, and so
+/// does everything that only server code was using.
+fn build_client_module(
+    module: &Module,
+    items: &[ItemInfo],
+    known: &ServerImports,
+) -> (Module, Vec<RpcFunction>) {
+    // Names only the removed code used. Private declarations among them are
+    // server code in practice (`const STAFF_NOTE = "..."`), so they go as well,
+    // which can free up more names.
+    let mut gone: HashSet<usize> = (0..items.len()).filter(|&i| items[i].server).collect();
+    let unused = loop {
+        let used_by = |removed: bool| -> HashSet<&str> {
+            items
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| gone.contains(i) == removed)
+                .flat_map(|(_, item)| item.refs.iter().map(String::as_str))
+                .collect()
+        };
+        let kept = used_by(false);
+        let unused: HashSet<String> = used_by(true)
+            .into_iter()
+            .filter(|n| !kept.contains(n))
+            .map(String::from)
+            .collect();
+        let more: Vec<usize> = (0..items.len())
+            .filter(|i| {
+                let item = &items[*i];
+                !gone.contains(i)
+                    && !item.exported
+                    && item.kind.is_some()
+                    && item.names.iter().all(|n| unused.contains(n))
+            })
+            .collect();
+        if more.is_empty() {
+            break unused;
+        }
+        gone.extend(more);
+    };
+
+    let mut removed_names: HashSet<String> = HashSet::new();
+    let mut body = vec![];
+    let mut rpc = vec![];
+    for (i, item) in module.body.iter().enumerate() {
+        let info = &items[i];
+        if !gone.contains(&i) {
+            body.push(item.clone());
+            continue;
+        }
+        let called = info.kind == Some(DeclKind::BoundaryCrossing);
+        if info.server && info.callable && (called || info.exported) {
+            let mut stub = item.clone();
+            let mut stubber = Stubber { item: info, rpc: None };
+            stub.visit_mut_with(&mut stubber);
+            rpc.extend(stubber.rpc);
+            body.push(stub);
+        } else {
+            removed_names.extend(info.names.iter().cloned());
+        }
+    }
+
+    let client = Module {
+        body: body
+            .into_iter()
+            .filter(|item| !is_server_import(item, known))
+            .filter_map(|item| without_server_reexports(item, known))
+            .filter_map(|item| without_exports(item, &removed_names))
+            .filter_map(|item| without_imports(item, &unused))
+            .collect(),
+        ..module.clone()
+    };
+    (client, rpc)
+}
+
+/// `import pg from 'pg'`, and `import './connect'` when that file opens one.
+fn is_server_import(item: &ModuleItem, known: &ServerImports) -> bool {
+    let ModuleItem::ModuleDecl(ModuleDecl::Import(i)) = item else { return false };
+    let source = str_value(&i.src);
+    !i.type_only
+        && (known.all(&source) || (i.specifiers.is_empty() && known.touches_server(&source)))
+}
+
+/// `export { db, label } from './db'` keeps only `label`. (`export *` from such a
+/// file is refused earlier, unless all of it is server code.)
+fn without_server_reexports(item: ModuleItem, known: &ServerImports) -> Option<ModuleItem> {
+    match item {
+        ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(mut e)) if e.src.is_some() && !e.type_only => {
+            let source = str_value(e.src.as_ref()?);
+            let before = e.specifiers.len();
+            e.specifiers.retain(|s| match s {
+                ExportSpecifier::Named(n) => {
+                    n.is_type_only || !known.is_server(&source, &export_name(&n.orig))
+                }
+                ExportSpecifier::Namespace(_) => !known.namespace(&source),
+                ExportSpecifier::Default(_) => !known.is_server(&source, "default"),
+            });
+            (before == 0 || !e.specifiers.is_empty())
+                .then_some(ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(e)))
+        }
+        ModuleItem::ModuleDecl(ModuleDecl::ExportAll(e))
+            if !e.type_only && known.all(&str_value(&e.src)) => None,
+        other => Some(other),
+    }
+}
+
+/// Items the server can't run: browser code, and values worked out from it
+/// while the file loads (`const half = window.innerWidth / 2`). A function that
+/// mentions one is fine until someone calls it.
+fn browser_items(module: &Module, items: &[ItemInfo]) -> HashSet<usize> {
+    let mut out: HashSet<usize> = (0..items.len()).filter(|&i| items[i].client).collect();
+    loop {
+        let names: HashSet<&str> =
+            out.iter().flat_map(|&i| items[i].names.iter().map(String::as_str)).collect();
+        let more: Vec<usize> = (0..items.len())
+            .filter(|i| {
+                let item = &items[*i];
+                !out.contains(i)
+                    && !item.server
+                    && !item.callable
+                    // `export { a, half }` only passes names on; `without_exports` sees to it.
+                    && !is_reexport(&module.body[*i])
+                    && item.refs.iter().any(|r| names.contains(r.as_str()))
+            })
+            .collect();
+        if more.is_empty() {
+            return out;
+        }
+        out.extend(more);
+    }
+}
+
+fn keep_items(module: &Module, items: &[ItemInfo], keep: impl Fn(usize) -> bool) -> Module {
+    let removed_names: HashSet<String> = (0..items.len())
+        .filter(|&i| !keep(i))
+        .flat_map(|i| items[i].names.iter().cloned())
+        .collect();
+    Module {
+        body: module
+            .body
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| keep(*i))
+            .filter_map(|(_, item)| without_exports(item.clone(), &removed_names))
+            .collect(),
+        ..module.clone()
+    }
+}
+
+/// Server module: everything except code that touches browser globals.
+fn build_server_module(module: &Module, items: &[ItemInfo]) -> Module {
+    let browser = browser_items(module, items);
+    keep_items(module, items, |i| !browser.contains(&i))
+}
+
+/// What a server that only answers calls has to load: the server functions, the
+/// other exports that aren't UI, and what those use. Leaving the components out
+/// matters, because their imports run too: a map library that wants `window`
+/// would stop the whole server while it starts.
+fn build_functions_module(module: &Module, items: &[ItemInfo]) -> Module {
+    let browser = browser_items(module, items);
+    let mut keep: HashSet<usize> = (0..items.len())
+        .filter(|i| {
+            let item = &items[*i];
+            !browser.contains(i) && (item.server || item.is_import || (item.exported && !item.ui))
+        })
+        .collect();
+    let used = loop {
+        let used: HashSet<String> =
+            keep.iter().flat_map(|&i| items[i].refs.iter().cloned()).collect();
+        let more: Vec<usize> = (0..items.len())
+            .filter(|i| {
+                let item = &items[*i];
+                let sets_up = item.names.is_empty()
+                    && item.writes.iter().any(|n| used.contains(n));
+                !keep.contains(i)
+                    && !browser.contains(i)
+                    && (sets_up || item.names.iter().any(|n| used.contains(n)))
+            })
+            .collect();
+        if more.is_empty() {
+            break used;
+        }
+        keep.extend(more);
+    };
+    // `export { a }`, `export default a` and types name things without using them.
+    let forwards = |i: usize| items[i].names.is_empty() && items[i].writes.is_empty() && {
+        matches!(module.body[i], ModuleItem::ModuleDecl(_))
+    };
+    let mut out = keep_items(module, items, |i| keep.contains(&i) || forwards(i));
+    let imported_only_for_ui: HashSet<String> = module
+        .body
+        .iter()
+        .filter_map(|item| match item {
+            ModuleItem::ModuleDecl(ModuleDecl::Import(i)) => Some(&i.specifiers),
+            _ => None,
+        })
+        .flatten()
+        .map(|s| match s {
+            ImportSpecifier::Named(n) => n.local.sym.to_string(),
+            ImportSpecifier::Default(d) => d.local.sym.to_string(),
+            ImportSpecifier::Namespace(n) => n.local.sym.to_string(),
+        })
+        .filter(|name| !used.contains(name))
+        .collect();
+    let exported: HashSet<String> = out
+        .body
+        .iter()
+        .filter_map(|item| match item {
+            ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(e)) if e.src.is_none() => Some(e),
+            _ => None,
+        })
+        .flat_map(|e| &e.specifiers)
+        .filter_map(|s| match s {
+            ExportSpecifier::Named(n) => Some(export_name(&n.orig)),
+            _ => None,
+        })
+        .collect();
+    let unused = imported_only_for_ui.difference(&exported).cloned().collect();
+    out.body = std::mem::take(&mut out.body)
+        .into_iter()
+        .filter_map(|item| without_imports(item, &unused))
+        .collect();
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -139,64 +562,143 @@ impl Transformer {
     /// files are React components. `.blazefw.ts` files are also parsed in TSX
     /// mode, so old-style `<T>x` type assertions must be written `x as T`.
     pub fn transform(source: &str) -> Result<SliceResult, TransformError> {
-        // Parse — TSX so JSX elements and TypeScript syntax are both accepted.
-        let cm: Lrc<SourceMap> = Default::default();
-        let fm = cm.new_source_file(FileName::Anon.into(), source.to_string());
+        Self::transform_with(source, &[])
+    }
+
+    /// Like [`Transformer::transform`], told which imports lead to server code.
+    pub fn transform_with(
+        source: &str,
+        server_imports: &[ServerImport],
+    ) -> Result<SliceResult, TransformError> {
+        let known = ServerImports::new(server_imports);
+        let (mut module, cm) = parse(source, false)?;
+        let line = |pos: BytePos| cm.lookup_char_pos(pos).line;
+        split_var_decls(&mut module);
+
+        let mut a11y = AccessibilityScanner::new();
+        module.visit_with(&mut a11y);
+
+        // Classify
+        let classifier = Classifier::classify_with(&module, &known, true);
+
+        if !classifier.errors.is_empty() {
+            let lines: Vec<String> = classifier
+                .errors
+                .iter()
+                .map(|e| format!("line {}: {}", line(e.span.lo), e.message))
+                .collect();
+            return Err(TransformError {
+                message: format!("cannot split this file safely:\n  {}", lines.join("\n  ")),
+            });
+        }
+
+        let (client_module, rpc) = build_client_module(&module, &classifier.items, &known);
+        let client_header = "// [blazefw:client] Auto-generated client bundle.\n";
+        let client_js = format!("{}{}", client_header, emit_module(&client_module, cm.clone()));
+
+        let server_half = |module: &Module| {
+            format!(
+                "// [blazefw:server] Auto-generated server bundle.\n{}{}",
+                emit_module(module, cm.clone()),
+                server_functions_export(&rpc)
+            )
+        };
+        let server_js = server_half(&build_server_module(&module, &classifier.items));
+        let functions_js = server_half(&build_functions_module(&module, &classifier.items));
+
+        Ok(SliceResult { server_js, client_js, functions_js, rpc, violations: a11y.violations })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public: analysis of ordinary files
+// ---------------------------------------------------------------------------
+
+/// What a file imports and which of its exports are server code. The Vite
+/// plugin asks this of the files a `.blazefw` file imports.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Analysis {
+    /// Specifiers loaded at runtime (type-only imports left out).
+    pub imports: Vec<String>,
+    pub server_exports: Vec<String>,
+    /// Holds server code at all, exported or not.
+    pub has_server_code: bool,
+}
+
+pub fn analyze(source: &str, server_imports: &[ServerImport]) -> Result<Analysis, TransformError> {
+    let known = ServerImports::new(server_imports);
+    let (mut module, _) = parse(source, true)?;
+    split_var_decls(&mut module);
+    let classifier = Classifier::classify_with(&module, &known, false);
+    let mut imports = RuntimeImports(vec![]);
+    module.visit_with(&mut imports);
+    imports.0.sort();
+    imports.0.dedup();
+    Ok(Analysis {
+        server_exports: classifier.server_exports(&module, &known),
+        has_server_code: classifier.items.iter().any(|i| i.server)
+            || imports.0.iter().any(|s| known.touches_server(s)),
+        imports: imports.0,
+    })
+}
+
+struct RuntimeImports(Vec<String>);
+
+impl Visit for RuntimeImports {
+    fn visit_import_decl(&mut self, i: &ImportDecl) {
+        let only_types = !i.specifiers.is_empty()
+            && i.specifiers
+                .iter()
+                .all(|s| matches!(s, ImportSpecifier::Named(n) if n.is_type_only));
+        if !i.type_only && !only_types {
+            self.0.push(str_value(&i.src));
+        }
+    }
+    fn visit_named_export(&mut self, e: &NamedExport) {
+        if let (false, Some(src)) = (e.type_only, &e.src) {
+            self.0.push(str_value(src));
+        }
+    }
+    fn visit_export_all(&mut self, e: &ExportAll) {
+        if !e.type_only {
+            self.0.push(str_value(&e.src));
+        }
+    }
+    fn visit_call_expr(&mut self, call: &CallExpr) {
+        let loads = matches!(&call.callee, Callee::Import(_))
+            || matches!(&call.callee, Callee::Expr(e) if matches!(e.as_ref(), Expr::Ident(i) if i.sym.as_ref() == "require"));
+        if let (true, Some(arg)) = (loads, call.args.first()) {
+            self.0.extend(literal_specifier(&arg.expr));
+        }
+        call.visit_children_with(self);
+    }
+}
+
+/// `maybe_plain_ts`: an ordinary `.ts` file may hold `<T>(x: T) => x`, which TSX
+/// mode reads as a tag. Not tried for sliced files, where it would turn a broken
+/// `<div>x` into a type assertion.
+fn parse(source: &str, maybe_plain_ts: bool) -> Result<(Module, Lrc<SourceMap>), TransformError> {
+    let cm: Lrc<SourceMap> = Default::default();
+    let fm = cm.new_source_file(FileName::Anon.into(), source.to_string());
+    let parse_as = |tsx: bool| {
         let lexer = Lexer::new(
-            Syntax::Typescript(TsSyntax {
-                tsx: true,
-                ..Default::default()
-            }),
+            Syntax::Typescript(TsSyntax { tsx, decorators: true, ..Default::default() }),
             Default::default(),
             StringInput::from(&*fm),
             None,
         );
-        let module = Parser::new_from(lexer)
-            .parse_module()
-            .map_err(|e| TransformError {
-                message: format!("failed to parse source: {:?}", e),
-            })?;
-
-        // Classify
-        let classifier = Classifier::classify(&module);
-
-        let client_only_names = classifier.names_of_kind(&DeclKind::ClientOnly);
-        let server_only_names = classifier.names_of_kind(&DeclKind::ServerOnly);
-        let boundary_names: HashSet<String> = classifier
-            .names_of_kind(&DeclKind::BoundaryCrossing)
-            .into_iter()
-            .map(String::from)
-            .collect();
-
-        // --- Server module ---
-        // Remove ClientOnly declarations; keep everything else.
-        let mut server_module = module.clone();
-        server_module.body.retain(|item| {
-            module_item_name(item)
-                .map(|n| !client_only_names.contains(n.as_str()))
-                .unwrap_or(true)
-        });
-        let server_header = "// [blazefw:server] Auto-generated server bundle.\n";
-        let server_js = format!("{}{}", server_header, emit_module(&server_module, cm.clone()));
-
-        // --- Client module ---
-        // Remove ServerOnly declarations; replace BoundaryCrossing bodies with RPC stubs.
-        let mut client_module = module.clone();
-        client_module.body.retain(|item| {
-            module_item_name(item)
-                .map(|n| !server_only_names.contains(n.as_str()))
-                .unwrap_or(true)
-        });
-
-        // Replace BoundaryCrossing function bodies
-        let mut stubber = RpcStubber { boundary_names };
-        client_module.visit_mut_with(&mut stubber);
-
-        let client_header = "// [blazefw:client] Auto-generated client bundle.\n";
-        let client_js = format!("{}{}", client_header, emit_module(&client_module, cm));
-
-        Ok(SliceResult { server_js, client_js })
-    }
+        Parser::new_from(lexer).parse_module()
+    };
+    parse_as(true)
+        .or_else(|e| if maybe_plain_ts { parse_as(false).map_err(|_| e) } else { Err(e) })
+        .map(|m| (m, cm.clone()))
+        .map_err(|e| TransformError {
+            message: format!(
+                "failed to parse source: line {}: {}",
+                cm.lookup_char_pos(swc_core::common::Spanned::span(&e).lo).line,
+                e.into_kind().msg()
+            ),
+        })
 }
 
 // ---------------------------------------------------------------------------

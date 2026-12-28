@@ -1,5 +1,30 @@
-import type { Plugin } from "vite";
-import { sliceSource } from "./bridge.js";
+import { existsSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import type { Plugin, ResolvedConfig, Rollup } from "vite";
+
+type PluginContext = Rollup.PluginContext;
+import { sliceSource, type RpcFunction, type SliceResult } from "./bridge.js";
+import {
+  endpointName,
+  readArgs,
+  RESOLVED_RUNTIME_ID,
+  RPC_PREFIX,
+  RUNTIME_CODE,
+  RUNTIME_ID,
+  sendJson,
+  toPositional,
+} from "./rpc.js";
+import {
+  RESOLVED_SERVER_ENTRY_ID,
+  SERVER_ENTRY_ID,
+  serverBuildConfig,
+  serverEntry,
+  wantsServerBuild,
+  writeEndpoints,
+  type Endpoint,
+} from "./server-build.js";
+import { IN_NODE_MODULES, ServerGraph, SOURCE_FILE, type PackageOptions } from "./server-graph.js";
 
 export interface BlazefwPluginOptions {
   /**
@@ -31,9 +56,37 @@ export interface BlazefwPluginOptions {
    * @default true
    */
   a11y?: boolean;
+  /**
+   * The plugin works out by itself which packages only run on a server. Correct
+   * it here: `server` keeps more packages out of the browser, `browser` allows
+   * one it took for a server package.
+   */
+  packages?: PackageOptions;
 }
 
-const DEFAULT_PATTERN = /.blazefw.tsx?$/;
+const DEFAULT_PATTERN = /\.blazefw\.tsx?$/;
+
+/**
+ * `define: { "process.env.API_URL": ... }` puts a constant in that place, so the
+ * compiler must not take it for the environment. It sees a plain name instead.
+ * Only whole variables count: `define: { "process.env": ... }` says nothing about
+ * which of them are public.
+ */
+function definedConstants(define: Record<string, unknown> | undefined) {
+  const names = Object.keys(define ?? {}).filter((k) => /^process\.env\.[\w$]+$/.test(k));
+  const alias = (i: number) => `__blazefw_define_${i}__`;
+  return {
+    hide: (code: string) =>
+      names.reduce(
+        (c, name, i) => c.replace(new RegExp(`${name.replace(/[.$]/g, "\\$&")}(?![\\w$])`, "g"), alias(i)),
+        code,
+      ),
+    show: (code: string) => names.reduce((c, name, i) => c.replaceAll(alias(i), () => name), code),
+  };
+}
+
+/** `./x.ts?raw` and the like ask for something other than the module. */
+const NOT_A_MODULE = /[?&](?:raw|url|worker|sharedworker)\b/;
 
 /**
  * Vite plugin that intercepts BlazeFW component files and routes them
@@ -54,6 +107,7 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
     sidecar = true,
     inspector = true,
     a11y = true,
+    packages,
   } = options;
 
   const pattern = include ?? DEFAULT_PATTERN;
@@ -65,42 +119,267 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
   if (!inspector) {
     console.log("[blazefw] Inspector overlay disabled");
   }
-  // sidecar / a11y flags are reserved for future build-time gating.
+  // Reserved for future build-time gating.
   void sidecar;
-  void a11y;
 
-  // Cache keyed by file id → sliced result, cleared on each hot-reload.
-  const cache = new Map<string, { server_js: string; client_js: string }>();
+  // Sliced result per file. The source is kept with it because other plugins
+  // hand the browser and server builds different code (React's refresh hooks).
+  const cache = new Map<string, { source: string; sliced: SliceResult }>();
 
-  return {
+  // The ordinary files each .blazefw file's split depends on.
+  const helpersOf = new Map<string, string[]>();
+
+  // Every server function the browser may call, and the file it lives in.
+  const endpoints = new Map<string, Endpoint>();
+
+  function registerEndpoints(file: string, functions: RpcFunction[]): void {
+    for (const [name, e] of endpoints) if (e.file === file) endpoints.delete(name);
+    for (const fn of functions) {
+      const other = endpoints.get(fn.name);
+      if (other) {
+        throw new Error(
+          `[blazefw] two server functions are called "${fn.name}": one in ${other.file}, ` +
+            `one in ${file}. They would share the address ${RPC_PREFIX}${fn.name}, so rename one.`,
+        );
+      }
+      endpoints.set(fn.name, { file, fn });
+    }
+  }
+
+  let isBuild = false;
+  let isSSRBuild = false;
+  let isServerBuild = false;
+  // The app renders components on a server of its own (or in a test), so the
+  // server half has to include them.
+  let rendersOnServer = false;
+  let config: ResolvedConfig;
+  let graph: ServerGraph;
+
+  let constants = definedConstants({});
+
+  // Files whose split came from `load`; `transform` has nothing left to do there.
+  const loaded = new Set<string>();
+
+  const isSliced = (id: string) => pattern.test(id.split("?")[0]!) && !NOT_A_MODULE.test(id);
+
+  async function slice(ctx: PluginContext, original: string, id: string, isSSR: boolean) {
+    const file = id.split("?")[0]!;
+    const code = constants.hide(original);
+    const { known, files } = await graph.serverImports(file, code, async (source, importer) => {
+      const found = await ctx.resolve(source, importer, { skipSelf: true });
+      return found && !found.external ? found.id : undefined;
+    });
+    // A helper that starts or stops using a server package changes the split.
+    for (const helper of files) ctx.addWatchFile(helper);
+    helpersOf.set(file, files);
+    const source = JSON.stringify([code, known]);
+
+    // Use cached result if available (avoids re-running the compiler
+    // on every module graph re-evaluation within the same build).
+    let entry = cache.get(file);
+    if (entry?.source !== source) {
+      entry = { source, sliced: await sliceSource(code, known) };
+      cache.set(file, entry);
+      registerEndpoints(file, entry.sliced.rpc);
+      // Warnings, not errors: a rule can be wrong about a wrapped component.
+      for (const v of a11y && !isServerBuild ? entry.sliced.violations : []) {
+        ctx.warn(`[blazefw] <${v.element}>: ${v.message} (${v.rule}, WCAG ${v.wcag})`);
+      }
+    }
+    const { sliced } = entry;
+    if (isSSR) return constants.show(rendersOnServer ? sliced.server_js : sliced.functions_js);
+    const js = constants.show(sliced.client_js);
+    return sliced.rpc.length > 0
+      ? `import { __blazefw_rpc } from "${RUNTIME_ID}";\n${js}`
+      : js;
+  }
+
+  const plugin = {
     name: "blazefw-compiler",
+    // Run before Vite's esbuild step. After it the JSX and types are gone, and
+    // the compiler needs both to tell a component from a server function.
+    enforce: "pre",
+
+    // `vite build --ssr` without an entry builds the production server.
+    config(user, { command }) {
+      isServerBuild = wantsServerBuild(user, command);
+      return {
+        ...(isServerBuild ? serverBuildConfig(user) : {}),
+        // Vite bundles web workers apart, without the app's plugins.
+        worker: { plugins: () => [workerPlugin] },
+        // Vite's dev server copies packages to a cache folder without the .wasm
+        // file that lies next to them, and then answers its address with a page.
+        optimizeDeps: { exclude: ["@blazefw/core", "@blazefw/crdt"] },
+      };
+    },
+
+    // `transform` keeps server code out of every .blazefw file. What is left is
+    // an ordinary file that the browser needs and that also uses a server
+    // package. Nothing can split that, so stop the build.
+    async resolveId(source, importer, options) {
+      if (source === RUNTIME_ID) return RESOLVED_RUNTIME_ID;
+      if (source === SERVER_ENTRY_ID) return RESOLVED_SERVER_ENTRY_ID;
+      if (options?.ssr || !importer || /^[./\0]/.test(source)) return null;
+      const file = importer.split("?")[0]!;
+      if (/[\\/]node_modules[\\/]/.test(file)) return null;
+      if (!(await graph.isServerPackage(source, file))) return null;
+      // The dependency pre-scan reads files before they are sliced.
+      if ((options as { scan?: boolean } | undefined)?.scan) {
+        return { id: source, external: true };
+      }
+      this.error(
+        `[blazefw] ${file} imports "${source}", which only works on the server, ` +
+          `but this file is part of the browser bundle.\n` +
+          `Only server functions in .blazefw files may use it. If the browser needs ` +
+          `something else from this file, move that to a file of its own. If "${source}" ` +
+          `does work in browsers, add it to the plugin's packages.browser option.`,
+      );
+    },
+
+    async load(id, options) {
+      if (id === RESOLVED_RUNTIME_ID) return RUNTIME_CODE;
+      if (isSliced(id)) {
+        // Here and not in `transform`: a source map holds the text that `load`
+        // gave, and it is published next to the bundle.
+        const file = id.split("?")[0]!;
+        if (!existsSync(file)) return null;
+        const isSSR = options?.ssr ?? false;
+        const code = await slice(this, await readFile(file, "utf8"), id, isSSR);
+        loaded.add(`${isSSR}:${id}`);
+        return code;
+      }
+      if (id !== RESOLVED_SERVER_ENTRY_ID) return null;
+      const resolve = config.createResolver();
+      const importer = join(config.root, "index.html");
+      if (!(await resolve("@blazefw/server", importer, false, true).catch(() => undefined))) {
+        this.error("[blazefw] the server build needs @blazefw/server. Add it to your dependencies.");
+      }
+      const entry = serverEntry(config);
+      if ("error" in entry) this.error(`[blazefw] ${entry.error}`);
+      return entry.code;
+    },
+
+    // In dev, answer the calls here by running the function's server half.
+    // Names this app doesn't define fall through, so a `server.proxy` entry for
+    // a separate @blazefw/server keeps working.
+    configureServer(server) {
+      server.middlewares.use(async (req, res, next) => {
+        const endpoint = endpoints.get(endpointName(req.url) ?? "");
+        if (!endpoint) return next();
+        const { file, fn } = endpoint;
+        try {
+          if (req.method !== "POST") {
+            return sendJson(res, 405, { error: { message: "Use POST", fn: fn.name } });
+          }
+          // A cross-site form can't send this type without a preflight.
+          if (!/^application\/json\s*(;|$)/i.test(req.headers["content-type"] ?? "")) {
+            return sendJson(res, 415, { error: { message: "Send application/json", fn: fn.name } });
+          }
+          const args = await readArgs(req);
+          if (args === "too large") {
+            return sendJson(res, 413, { error: { message: "Request body too large", fn: fn.name } });
+          }
+          if (!args) {
+            return sendJson(res, 400, {
+              error: { message: "Request body must be a JSON object of named args", fn: fn.name },
+            });
+          }
+          const mod = await server.ssrLoadModule(file);
+          const impl = mod["__blazefw_functions"]?.[fn.name] ?? mod["default"];
+          sendJson(res, 200, await impl(...toPositional(fn, args)));
+        } catch (cause) {
+          // The terminal gets the details; the browser doesn't, as in production.
+          const err = cause instanceof Error ? cause : new Error(String(cause));
+          server.ssrFixStacktrace(err);
+          server.config.logger.error(`[blazefw] ${fn.name}() threw\n${err.stack ?? err.message}`);
+          sendJson(res, 500, { error: { message: "Internal server error", fn: fn.name } });
+        }
+      });
+    },
+
+    writeBundle() {
+      if (isBuild && !isSSRBuild) {
+        writeEndpoints(config.cacheDir, config.root, endpoints.values());
+      }
+    },
+
+    // A static build has nothing to answer these calls. Say so while someone
+    // is looking, not when a visitor presses the button.
+    closeBundle() {
+      if (endpoints.size > 0 && isBuild && !isSSRBuild) {
+        console.warn(
+          `[blazefw] this build calls ${endpoints.size} server function(s): ` +
+            `${[...endpoints.keys()].join(", ")}. Something must answer POST ${RPC_PREFIX}<name>, ` +
+            `or those calls fail. Static hosting alone won't; \`vite build --ssr\` builds a server that does.`,
+        );
+      }
+    },
+
+    configResolved(resolved) {
+      config = resolved;
+      isBuild = config.command === "build";
+      isSSRBuild = Boolean(config.build.ssr);
+      rendersOnServer =
+        config.appType === "custom" || (isSSRBuild && !isServerBuild) || Boolean(process.env.VITEST);
+      const resolve = config.createResolver();
+      constants = definedConstants(config.define);
+      graph = new ServerGraph(
+        // Not as SSR: what matters is what the browser would get.
+        (source, importer) => resolve(source, importer, false, false),
+        (file) => pattern.test(file),
+        packages,
+        constants.hide,
+      );
+    },
 
     // Tell Vite this plugin handles its own HMR invalidation.
-    handleHotUpdate({ file, server }) {
+    handleHotUpdate({ file, modules, server }) {
       if (pattern.test(file)) {
         cache.delete(file);
         server.ws.send({ type: "full-reload" });
+        // Nothing for Vite to update as well: the page is on its way out, and
+        // cutting off those requests fills its console with errors.
+        return [];
       }
+      // Vite only refreshes the import URLs of files that use a changed helper.
+      // Naming those files here makes it split them again.
+      const users = [...helpersOf].filter(([, helpers]) => helpers.includes(file));
+      if (users.length === 0) return;
+      return [
+        ...modules,
+        ...users.flatMap(([user]) => [...(server.moduleGraph.getModulesByFile(user) ?? [])]),
+      ];
     },
 
     async transform(code, id, options) {
-      if (!pattern.test(id)) return null;
-
       const isSSR = options?.ssr ?? false;
-
-      // Use cached result if available (avoids re-running the compiler
-      // on every module graph re-evaluation within the same build).
-      let sliced = cache.get(id);
-      if (!sliced) {
-        sliced = await sliceSource(code);
-        cache.set(id, sliced);
+      if (isSliced(id)) {
+        // Another plugin's `load` came first, or there is no file on disk.
+        if (loaded.has(`${isSSR}:${id}`)) return null;
+        return { code: await slice(this, code, id, isSSR), map: null };
       }
 
-      return {
-        code: isSSR ? sliced.server_js : sliced.client_js,
-        // No source map yet — will be added once the Rust codegen emits them.
-        map: null,
-      };
+      const file = id.split("?")[0]!;
+      if (isSSR || !SOURCE_FILE.test(file) || IN_NODE_MODULES.test(file) || /^\0/.test(id)) return null;
+      if (NOT_A_MODULE.test(id) || !(await graph.readsEnvironment(code))) return null;
+      this.error(
+        `[blazefw] ${file} reads the server's environment (process.env), ` +
+          `but this file is part of the browser bundle.\n` +
+          `Browsers have no process.env, and a fallback written next to it would be public. ` +
+          `Move the part the browser needs to a file of its own, or use import.meta.env.VITE_* for public settings.`,
+      );
     },
+  } satisfies Plugin;
+
+  // Shares everything with the plugin above, so a call made from a worker gets
+  // an endpoint like any other.
+  const workerPlugin: Plugin = {
+    name: "blazefw-compiler:worker",
+    enforce: "pre",
+    resolveId: plugin.resolveId,
+    load: plugin.load,
+    transform: plugin.transform,
   };
+
+  return plugin;
 }

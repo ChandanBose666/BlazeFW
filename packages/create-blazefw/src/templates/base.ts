@@ -42,6 +42,7 @@ export function packageJson(opts: BaseTemplateOptions): string {
       devDependencies: {
         '@blazefw/compiler': '^0.1.0',
         '@blazefw/vite-plugin': '^0.1.0',
+        '@types/node': '^22.0.0',
         '@types/react': '^18',
         '@types/react-dom': '^18',
         '@vitejs/plugin-react': '^4.3.0',
@@ -73,6 +74,14 @@ export function viteConfig(features: FeatureId[]): string {
       ? `blazefw({ ${disabled.join(', ')} })`
       : 'blazefw()';
 
+  // useSync connects to /sync on the page's own address.
+  const serverConfig = features.includes('sync')
+    ? `
+  server: {
+    proxy: { '/sync': { target: 'ws://localhost:4000', ws: true } },
+  },`
+    : '';
+
   return `import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { blazefw } from '@blazefw/vite-plugin';
@@ -81,19 +90,17 @@ export default defineConfig({
   plugins: [
     react(),
     ${pluginCall},
-  ],
+  ],${serverConfig}
 });
 `;
 }
 
 // ─── tsconfig.json ────────────────────────────────────────────────────────────
 
-export function tsConfig(features: FeatureId[]): string {
-  // `vite/client` provides ambient `import.meta.hot` / `import.meta.env`;
-  // the `sync` pillar's src/sync-server.ts runs in Node, so it needs `node`.
-  const types = features.includes('sync')
-    ? ['vite/client', 'node']
-    : ['vite/client'];
+export function tsConfig(): string {
+  // `vite/client` provides ambient `import.meta.hot` / `import.meta.env`.
+  // `node` is for server code: a .blazefw.tsx file can use process.env and node:*.
+  const types = ['vite/client', 'node'];
 
   return JSON.stringify(
     {
@@ -231,9 +238,12 @@ ${features.map((f) => {
         <Stack direction="column" gap={1}>
           <Text variant="label">Zero-Fetch Sync</Text>
           <Text variant="caption" color="muted">
-            {synced ? \`doc.title = "\${doc.title ?? 'untitled'}"\` : 'Start the sync server: node src/sync-server.js'}
+            {synced
+              ? \`Last ping \${doc.ping}. Open this page in a second tab to see it there too.\`
+              : 'Start the server with node src/sync-server.js, reload, then press Ping.'}
           </Text>
         </Stack>
+        <Action size="sm" onPress={() => ping('ping', new Date().toLocaleTimeString())}>Ping</Action>
       </Stack>\n`
     : '';
 
@@ -242,7 +252,7 @@ ${features.map((f) => {
     : '';
 
   const syncHook = features.includes('sync')
-    ? `\n  const [doc] = useSync('demo', 'welcome-doc');\n  const synced = doc.title !== undefined;\n`
+    ? `\n  const [doc, ping] = useSync('demo', 'welcome-doc');\n  const synced = doc.ping !== undefined;\n`
     : '';
 
   return `import { useState } from 'react';

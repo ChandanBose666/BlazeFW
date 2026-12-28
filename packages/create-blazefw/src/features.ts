@@ -32,14 +32,12 @@ function syncTemplate(): FeatureTemplate {
         '@blazefw/crdt': '^0.1.0',
         '@blazefw/sync-server': '^0.1.0',
       },
-      devDependencies: {
-        '@types/node': '^22.0.0',
-      },
     },
     note: 'Start the sync server in a separate terminal:\n  node src/sync-server.js',
     files: [
       {
-        path: 'src/sync-server.ts',
+        // Plain JS, so `node src/sync-server.js` runs on every supported Node.
+        path: 'src/sync-server.js',
         content: `import { createSyncServer } from '@blazefw/sync-server';
 
 const server = await createSyncServer({ port: 4000 });
@@ -200,7 +198,8 @@ function a11yTemplate(): FeatureTemplate {
     },
     note: [
       'Accessibility utilities are ready in @blazefw/a11y.',
-      'Audit your built HTML with: pnpm a11y:audit',
+      'Audit a built HTML file with: pnpm a11y:audit',
+      '(it reads the file without running scripts, so here that is only the page shell)',
       'Add to CI with: pnpm a11y:audit:ci (never blocks the build)',
     ].join('\n  '),
     files: [

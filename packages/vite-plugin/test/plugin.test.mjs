@@ -1,0 +1,562 @@
+// Builds small apps with the real compiler and Vite, then reads the output.
+// Needs the native compiler or its WASM build (`pnpm build` makes the former).
+import assert from "node:assert/strict";
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { after, before, test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { build, createServer } from "vite";
+import { blazefw } from "../dist/index.js";
+import { SERVER_MODULES, isServerModule } from "../dist/server-modules.js";
+
+const dirs = [];
+let server;
+let base;
+after(async () => {
+  await server?.close();
+  dirs.forEach((d) => rmSync(d, { recursive: true, force: true }));
+});
+
+function app(files, options) {
+  const root = mkdtempSync(join(tmpdir(), "blazefw-plugin-"));
+  dirs.push(root);
+  for (const [name, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, name)), { recursive: true });
+    writeFileSync(join(root, name), text);
+  }
+  return {
+    root,
+    configFile: false,
+    logLevel: "silent",
+    esbuild: { jsx: "transform", jsxFactory: "h", tsconfigRaw: {} },
+    plugins: [blazefw({ sync: false, inspector: false, ...options })],
+  };
+}
+
+/** Bundles `files` (entry: main.tsx) and returns the browser code as one string. */
+async function bundle(files, options, onwarn) {
+  const config = app(files, options);
+  const { root } = config;
+  await build({
+    ...config,
+    build: { minify: false, rollupOptions: { input: join(root, "main.tsx"), onwarn } },
+  });
+  const assets = join(root, "dist", "assets");
+  return readdirSync(assets).map((f) => readFileSync(join(assets, f), "utf8")).join("\n");
+}
+
+const MAIN = `import { App } from "./App.blazefw";\nconst h = (...a: unknown[]) => a;\nconsole.log(h, App);`;
+const COMPONENT = `declare const h: any;\nexport function App() { return <button onClick={() => getUser("1")}>Load</button>; }`;
+
+const RPC_APP = {
+  "Api.blazefw.tsx": `
+export async function join(book: string, copies = 1, ...tags: string[]) { return { key: process.env.TEST_KEY, book, copies, tags }; }
+export async function boom() { throw new Error("internal detail " + process.env.TEST_KEY); }
+async function hidden() { return process.env.TEST_KEY!.length; }
+export function A() { return <button onClick={() => hidden()}>n</button>; }`,
+};
+
+before(async () => {
+  process.env.TEST_KEY = "k1";
+  server = await createServer({
+    ...app(RPC_APP),
+    server: { port: 0, host: "127.0.0.1", ws: false },
+    optimizeDeps: { noDiscovery: true },
+  });
+  await server.listen();
+  base = `http://127.0.0.1:${server.httpServer.address().port}`;
+  // The browser asks for the file first; that is what makes its functions known.
+  await (await fetch(`${base}/Api.blazefw.tsx`)).text();
+});
+
+test("an edited .blazefw file reloads the page once, with the new code", async () => {
+  const config = app({ "Page.blazefw.tsx": 'export const word = "before";', "main.tsx": 'import { word } from "./Page.blazefw";\nconsole.log(word);' });
+  const dev = await createServer({ ...config, css: { postcss: {} }, server: { port: 0, host: "127.0.0.1" } });
+  try {
+    await dev.listen();
+    const read = async (file) => (await fetch(`http://127.0.0.1:${dev.httpServer.address().port}/${file}`)).text();
+    await read("main.tsx");
+    assert.match(await read("Page.blazefw.tsx"), /before/);
+    const sent = [];
+    const send = dev.ws.send;
+    dev.ws.send = (...args) => { sent.push(args[0].type); send.apply(dev.ws, args); };
+    writeFileSync(join(config.root, "Page.blazefw.tsx"), 'export const word = "after";');
+    for (let i = 0; i < 100 && sent.length === 0; i++) await new Promise((r) => setTimeout(r, 50));
+    await new Promise((r) => setTimeout(r, 300));
+    assert.deepEqual(sent, ["full-reload"]);
+    assert.match(await read("Page.blazefw.tsx"), /after/);
+  } finally {
+    await dev.close();
+  }
+});
+
+test("vite dev serves the sync engine's WASM file", async () => {
+  // Laid out like the npm packages: core loads crdt, crdt loads the file next to it.
+  const config = app({
+    "node_modules/@blazefw/core/package.json": '{"name":"@blazefw/core","version":"1.0.0","type":"module","main":"i.js"}',
+    "node_modules/@blazefw/core/i.js": 'export const load = async () => (await import("@blazefw/crdt")).default();',
+    "node_modules/@blazefw/crdt/package.json": '{"name":"@blazefw/crdt","version":"1.0.0","type":"module","main":"i.js"}',
+    "node_modules/@blazefw/crdt/i.js": 'export default () => fetch(new URL("engine.wasm", import.meta.url));',
+    "node_modules/@blazefw/crdt/engine.wasm": "\0asm",
+    "main.tsx": 'import { load } from "@blazefw/core";\nload();',
+    "index.html": '<script type="module" src="/main.tsx"></script>',
+  });
+  const dev = await createServer({ ...config, css: { postcss: {} }, server: { port: 0, host: "127.0.0.1", ws: false } });
+  try {
+    await dev.listen();
+    const base = `http://127.0.0.1:${dev.httpServer.address().port}`;
+    // Follow the imports the way a browser does.
+    const next = async (url, pattern) => new URL(pattern.exec(await (await fetch(new URL(url, base))).text())[1], new URL(url, base)).href;
+    const core = await next("/main.tsx", /from "([^"]+)"/);
+    const crdt = await next(core, /import\("([^"]+)"\)/);
+    const wasm = await fetch(new URL("engine.wasm", crdt));
+    assert.equal(wasm.headers.get("content-type"), "application/wasm");
+  } finally {
+    await dev.close();
+  }
+});
+
+test("server code and what it uses stay out of the browser bundle", async () => {
+  const js = await bundle({
+    "main.tsx": MAIN,
+    "App.blazefw.tsx": `import pg from "pg";
+import { rule } from "./rule";
+const pool = new pg.Pool({ connectionString: "postgres://admin:hunter2@db/prod" });
+export async function getUser(id: string) { return pool.query(rule + id); }
+${COMPONENT}`,
+    "rule.ts": `console.log("rule file ran"); export const rule = "select secret_rule";`,
+  });
+  for (const secret of ["hunter2", "secret_rule", "rule file ran", "node_modules/pg"]) {
+    assert.ok(!js.includes(secret), `${secret} is in the bundle`);
+  }
+  assert.match(js, /getUser/);
+});
+
+const SECRET = "postgres://admin:hunter2@db/prod";
+const DB = `import pg from "pg";\nexport const db = new pg.Pool({ connectionString: "${SECRET}" });`;
+const useDb = (statement, expr = "db") => `${statement}
+export async function getUser(id: string) { return ${expr}.query(id); }
+${COMPONENT}`;
+
+// Every way of reaching a helper file that opens a database.
+for (const [name, files] of Object.entries({
+  "a named import": { "App.blazefw.tsx": useDb(`import { db } from "./db";`), "db.ts": DB },
+  "a renamed import": { "App.blazefw.tsx": useDb(`import { db as d } from "./db";`, "d"), "db.ts": DB },
+  "a namespace import": { "App.blazefw.tsx": useDb(`import * as store from "./db";`, "store.db"), "db.ts": DB },
+  "a default import": {
+    "App.blazefw.tsx": useDb(`import db from "./db";`),
+    "db.ts": DB.replace("export const db =", "const db =") + "\nexport default db;",
+  },
+  "an index file": {
+    "App.blazefw.tsx": useDb(`import { db } from "./lib";`),
+    "lib/index.ts": `export * from "./db"; export { x } from "./x";`,
+    "lib/db.ts": DB,
+    "lib/x.ts": `export const x = 1;`,
+  },
+  "two files, with the password in the first": {
+    "App.blazefw.tsx": useDb(`import { db } from "./db";`),
+    "db.ts": `import { connect } from "./connect"; export const db = connect("${SECRET}");`,
+    "connect.ts": `import pg from "pg"; export const connect = (url: string) => new pg.Pool({ connectionString: url });`,
+  },
+  "files that import each other": {
+    "App.blazefw.tsx": useDb(`import { db } from "./a";`),
+    "a.ts": `import { open } from "./b"; export const url = "${SECRET}"; export const db = open();`,
+    "b.ts": `import pg from "pg"; import { url } from "./a"; export const open = () => new pg.Pool({ connectionString: url });`,
+  },
+  "a helper that reads the environment": {
+    "App.blazefw.tsx": useDb(`import { db } from "./db";`),
+    "db.ts": `const url = process.env.DB ?? "${SECRET}"; export const db = { query: (q: string) => url + q };`,
+  },
+})) {
+  test(`a database in a helper file stays on the server: ${name}`, async () => {
+    const js = await bundle({ "main.tsx": MAIN, ...files });
+    assert.ok(!js.includes("hunter2"), "the password is in the bundle");
+    assert.match(js, /__blazefw_rpc\("\/api\/__blazefw\/getUser"/);
+  });
+}
+
+test("a site with an index.html builds", async () => {
+  const config = app({
+    "index.html": `<div id="root"></div><script type="module" src="/main.tsx"></script>`,
+    "main.tsx": MAIN,
+    "App.blazefw.tsx": useDb(`import { db } from "./db";`),
+    "db.ts": DB,
+  });
+  await build(config);
+  const assets = join(config.root, "dist", "assets");
+  const js = readdirSync(assets).map((f) => readFileSync(join(assets, f), "utf8")).join("\n");
+  assert.ok(js.includes("getUser") && !js.includes("hunter2"));
+});
+
+test("a component may use the browser half of a mixed app", async () => {
+  const js = await bundle({
+    "main.tsx": MAIN,
+    "App.blazefw.tsx": `import { db } from "./db";
+import { title } from "./title";
+export async function getUser(id: string) { return db.query(title(id)); }
+export function App() { return <button onClick={() => getUser("1")}>{title("Load")}</button>; }
+declare const h: any;`,
+    "db.ts": DB,
+    "title.ts": `export const title = (s: string) => "shown:" + s;`,
+  });
+  assert.ok(!js.includes("hunter2"));
+  assert.match(js, /shown:/);
+});
+
+test("a component that uses a server helper itself stops the build", async () => {
+  await assert.rejects(
+    bundle({
+      "main.tsx": MAIN,
+      "App.blazefw.tsx": `import { db } from "./db";
+declare const h: any;
+export function App() { return <p>{db.query("1")}</p>; }`,
+      "db.ts": DB,
+    }),
+    (e) => /`App`/.test(e.message) && /\.\/db/.test(e.message),
+  );
+});
+
+test("an ordinary file with a browser half and a server half stops the build", async () => {
+  await assert.rejects(
+    bundle({
+      "main.tsx": MAIN,
+      "App.blazefw.tsx": `import { db, label } from "./db";
+declare const h: any;
+export async function getUser(id: string) { return db.query(id); }
+export function App() { return <button onClick={() => getUser("1")}>{label}</button>; }`,
+      "db.ts": `${DB}\nexport const label = "Load";`,
+    }),
+    /db\.ts imports "pg", which only works on the server/,
+  );
+});
+
+test("an ordinary file outside the split that uses a server package stops the build", async () => {
+  await assert.rejects(
+    bundle({ "main.tsx": `import { db } from "./db"; console.log(db);`, "db.ts": DB }),
+    /db\.ts imports "pg", which only works on the server/,
+  );
+});
+
+// A package nobody listed. It opens a socket, two files in.
+const ACME = {
+  "node_modules/acme-db/package.json": `{"name":"acme-db","type":"module","main":"index.js"}`,
+  "node_modules/acme-db/index.js": `export { open } from "./socket.js";`,
+  "node_modules/acme-db/socket.js": `import net from "net"; export const open = (url) => ({ query: (q) => net.connect(url + q) });`,
+  "App.blazefw.tsx": useDb(`import { db } from "./db";`),
+  "db.ts": `import { open } from "acme-db"; export const db = open("${SECRET}");`,
+  "main.tsx": MAIN,
+};
+
+test("a package that isn't on the list is recognised by what it loads", async () => {
+  assert.ok(!(await bundle(ACME)).includes("hunter2"));
+});
+
+test("a package with a browser version is left alone", async () => {
+  const js = await bundle({
+    ...ACME,
+    "node_modules/acme-db/package.json": `{"name":"acme-db","type":"module","main":"index.js","browser":{"./socket.js":"./web.js"}}`,
+    "node_modules/acme-db/web.js": `export const open = (url) => ({ query: (q) => "web:" + url + q });`,
+    "App.blazefw.tsx": `import { db } from "./db";
+declare const h: any;
+export function App() { return <p>{db.query("1")}</p>; }`,
+  });
+  assert.match(js, /web:/);
+});
+
+test("the packages option overrides the guess, both ways", async () => {
+  const quiet = {
+    ...ACME,
+    "node_modules/acme-db/socket.js": `export const open = (url) => ({ query: (q) => "quiet:" + url + q });`,
+  };
+  // Nothing in this package says "server", so only the app can.
+  assert.ok((await bundle(quiet)).includes("quiet:"));
+  const js = await bundle(quiet, { packages: { server: ["acme-db"] } });
+  assert.ok(!js.includes("quiet:") && !js.includes("hunter2"));
+
+  const direct = {
+    "main.tsx": MAIN,
+    "App.blazefw.tsx": `import { sign } from "jsonwebtoken";
+declare const h: any;
+export function App() { return <p>{sign("1")}</p>; }`,
+    "node_modules/jsonwebtoken/package.json": `{"name":"jsonwebtoken","type":"module","main":"index.js"}`,
+    "node_modules/jsonwebtoken/index.js": `export const sign = (x) => "signed:" + x;`,
+  };
+  await assert.rejects(bundle(direct), /jsonwebtoken/);
+  assert.match(await bundle(direct, { packages: { browser: ["jsonwebtoken"] } }), /signed:/);
+});
+
+test("dev: a helper that starts using a database moves to the server", async () => {
+  const config = app({
+    "node_modules/acme-db/package.json": ACME["node_modules/acme-db/package.json"],
+    "node_modules/acme-db/index.js": `import net from "net"; export const open = () => ({ query: (q) => typeof net.connect + " row " + q });`,
+    "Dev.blazefw.tsx": useDb(`import { db } from "./db";`),
+    "db.ts": `export const db = { query: (q: string) => "plain" + q };`,
+  });
+  const dev = await createServer({
+    ...config,
+    server: { port: 0, host: "127.0.0.1", ws: false },
+    optimizeDeps: { noDiscovery: true },
+  });
+  await dev.listen();
+  try {
+    const browserCode = async () => (await dev.transformRequest("/Dev.blazefw.tsx")).code;
+    assert.match(await browserCode(), /\.\/db|\/db\.ts/);
+    const helper = join(config.root, "db.ts");
+    writeFileSync(helper, `import { open } from "acme-db"; export const db = open();`);
+    dev.watcher.emit("change", helper);
+    for (let i = 0; i < 50 && !/__blazefw_rpc/.test(await browserCode()); i++) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    const code = await browserCode();
+    assert.match(code, /__blazefw_rpc\("\/api\/__blazefw\/getUser"/);
+    assert.doesNotMatch(code, /db\.ts/);
+    // And the button works: the call reaches the database through the helper.
+    const res = await fetch(`http://127.0.0.1:${dev.httpServer.address().port}/api/__blazefw/getUser`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: "7" }),
+    });
+    assert.deepEqual([res.status, await res.json()], [200, "function row 7"]);
+  } finally {
+    await dev.close();
+  }
+});
+
+test("compiler errors name the file, the line and the function", async () => {
+  await assert.rejects(
+    bundle({
+      "main.tsx": MAIN,
+      "App.blazefw.tsx": `\nexport function App() { window.x = process.env.SECRET; }`,
+    }),
+    (e) => /line 2/.test(e.message) && /`App`/.test(e.message) && /App\.blazefw\.tsx/.test(e.id ?? e.message),
+  );
+});
+
+test("only .blazefw files are sliced", async () => {
+  const js = await bundle({
+    "main.tsx": `import { a } from "./xblazefwytsx";\nconsole.log(a);`,
+    "xblazefwytsx.ts": `export const a = "kept";`,
+  });
+  assert.match(js, /kept/);
+});
+
+test("the server module list matches the compiler's", () => {
+  const rs = readFileSync(
+    fileURLToPath(new URL("../../compiler/src/triggers.rs", import.meta.url)),
+    "utf8",
+  );
+  const body = rs.match(/SERVER_IMPORT_TRIGGERS: &\[&str\] = &\[([^\]]*)\]/)[1];
+  assert.deepEqual([...body.matchAll(/"([^"]+)"/g)].map((m) => m[1]), SERVER_MODULES);
+  assert.ok(["node:sqlite", "mysql2/promise", "process", "dns/promises"].every(isServerModule));
+  assert.ok(!isServerModule("process/browser"));
+  assert.ok(!isServerModule("path-to-regexp"));
+});
+
+const post = (body, type = "application/json") => ({
+  method: "POST",
+  headers: { "content-type": type },
+  body,
+});
+
+test("dev: a stubbed function runs on the server with its arguments in order", async () => {
+  const call = async (name, args) =>
+    (await fetch(`${base}/api/__blazefw/${name}`, post(JSON.stringify(args)))).json();
+  assert.deepEqual(await call("join", { tags: ["x", "y"], book: "b1" }), {
+    key: "k1", book: "b1", copies: 1, tags: ["x", "y"],
+  });
+  assert.equal(await call("hidden", {}), 2);
+});
+
+test("dev: errors keep their details on the server, and bad requests are refused", async () => {
+  const hit = (name, init) => fetch(`${base}/api/__blazefw/${name}`, init);
+  const boom = await hit("boom", post("{}"));
+  assert.equal(boom.status, 500);
+  assert.ok(!(await boom.text()).includes("internal detail"));
+  assert.equal((await hit("join", { method: "GET" })).status, 405);
+  assert.equal((await hit("join", post("{}", "text/plain"))).status, 415);
+  assert.equal((await hit("join", post("[1]"))).status, 400);
+  assert.equal((await hit("join", post("{bad"))).status, 400);
+  assert.equal((await hit("join", post(JSON.stringify({ book: "x".repeat(2 ** 20) })))).status, 413);
+  assert.equal((await hit("toString", post("{}"))).status, 404);
+});
+
+test("two server functions with one name stop the build", async () => {
+  await assert.rejects(
+    bundle({
+      "main.tsx": `import { save } from "./A.blazefw";\nimport { save as b } from "./B.blazefw";\nconsole.log(save, b);`,
+      "A.blazefw.tsx": `export async function save() { return process.env.A; }`,
+      "B.blazefw.tsx": `export async function save() { return process.env.B; }`,
+    }),
+    /two server functions are called "save"/,
+  );
+});
+
+test("accessibility problems are reported while building", async () => {
+  const files = {
+    "main.tsx": MAIN,
+    "App.blazefw.tsx": `declare const h: any;\nexport function App() { return <div><img src="a.png" /><img src="b.png" alt="" /></div>; }`,
+  };
+  const warnings = [];
+  await bundle(files, {}, (w) => warnings.push(w.message));
+  assert.equal(warnings.filter((w) => /missing-alt/.test(w)).length, 1, warnings.join("\n"));
+  warnings.length = 0;
+  await bundle(files, { a11y: false }, (w) => warnings.push(w.message));
+  assert.deepEqual(warnings, []);
+});
+
+// Stands in for @blazefw/server: records what the built server tells it.
+const FAKE_SERVER = {
+  "node_modules/@blazefw/server/package.json": `{"name":"@blazefw/server","type":"module","main":"index.js"}`,
+  "node_modules/@blazefw/server/index.js": `export const calls = [];
+export const registerServerFn = (...a) => calls.push(a);
+export const start = (options) => { globalThis.__started = { calls, options }; };`,
+};
+const SERVED = {
+  "index.html": `<script type="module" src="/main.tsx"></script>`,
+  "package.json": `{"name":"served"}`,
+  "main.tsx": MAIN,
+  "App.blazefw.tsx": `import { db } from "./db";
+export async function getUser(id: string, limit = 5) { return { id, limit, row: db.query(id) }; }
+export async function unusedElsewhere() { return process.env.X; }
+${COMPONENT}`,
+  "db.ts": `const url = process.env.DB_URL; export const db = { query: (q: string) => url + "/" + q };`,
+  "Orphan.blazefw.tsx": `export async function orphan() { return process.env.X; }`,
+};
+
+test("vite build --ssr builds a server for the functions the site calls", async () => {
+  const config = app({ ...FAKE_SERVER, ...SERVED });
+  await build(config);
+  await build({ ...config, plugins: [blazefw({ sync: false })], build: { ssr: true } });
+
+  assert.ok(readdirSync(join(config.root, "dist")).includes("index.html"), "the site is still there");
+  assert.deepEqual(readdirSync(join(config.root, "dist-server")), ["server.mjs"]);
+
+  process.env.DB_URL = "db:";
+  await import(pathToFileURL(join(config.root, "dist-server", "server.mjs")).href);
+  const { calls, options } = globalThis.__started;
+  assert.deepEqual(options, { demo: false, site: join(config.root, "dist") });
+  const [name, fn, params] = calls.find(([n]) => n === "getUser");
+  assert.deepEqual([name, params.map((p) => p.name)], ["getUser", ["id", "limit"]]);
+  assert.deepEqual(await fn("7"), { id: "7", limit: 5, row: "db:/7" });
+  assert.ok(!calls.some(([n]) => n === "orphan"), "a file the site never loads gets no address");
+});
+
+test("a server build says what is missing", async () => {
+  const first = app({ ...FAKE_SERVER, ...SERVED });
+  await assert.rejects(build({ ...first, build: { ssr: true } }), /run `vite build` before/);
+  const second = app(SERVED);
+  await build(second);
+  await assert.rejects(build({ ...second, build: { ssr: true } }), /needs @blazefw\/server/);
+});
+
+test("an app with its own --ssr entry is left alone", async () => {
+  const config = app({ "entry.ts": `export const mine = 1;` });
+  await build({ ...config, build: { ssr: "entry.ts" } });
+  assert.deepEqual(readdirSync(join(config.root, "dist")), ["entry.mjs"]);
+});
+
+// --- ways around the split that once worked ---------------------------------
+
+const ENV_DB = `const url = process.env.DB ?? "${SECRET}"; export const db = { query: (q: string) => url + q };`;
+const IN_FILE = `const url = process.env.DB ?? "${SECRET}";
+export async function getUser(id: string) { return url + "SQLRULE" + id; }
+${COMPONENT}`;
+
+/** Builds a site and returns every published file as text, inline source maps decoded. */
+async function site(files, extra = {}) {
+  const config = app({ "index.html": `<script type="module" src="/main.tsx"></script>`, "main.tsx": MAIN, ...files });
+  await build({ ...config, ...extra, plugins: [...(extra.plugins ?? []), ...config.plugins] });
+  const assets = join(config.root, "dist", "assets");
+  return readdirSync(assets)
+    .map((f) => readFileSync(join(assets, f), "utf8"))
+    .join("\n")
+    .replace(/base64,([\w+/=]+)/g, (_, b) => Buffer.from(b, "base64").toString());
+}
+const assertClean = (text) => assert.ok(!/hunter2|SQLRULE/.test(text), "server code was published");
+
+for (const sourcemap of [true, "inline", "hidden"]) {
+  test(`source maps show the browser half only: ${sourcemap}`, async () => {
+    const text = await site({ "App.blazefw.tsx": `// was: ${SECRET}\n${IN_FILE}` }, { build: { sourcemap } });
+    assert.match(text, /sourcesContent/);
+    assertClean(text);
+  });
+}
+
+test("web workers are split too, next to the app's own worker plugins", async () => {
+  const worker = {
+    "w.ts": `import { getUser } from "./Api.blazefw"; getUser("1").then(postMessage);`,
+    "Api.blazefw.ts": IN_FILE.replace(COMPONENT, ""),
+  };
+  let used = 0;
+  const own = { name: "own", transform() { used++; } };
+  for (const main of [
+    `new Worker(new URL("./w.ts", import.meta.url), { type: "module" });`,
+    `import W from "./w?worker"; new W();`,
+  ]) {
+    const text = await site({ "main.tsx": main, ...worker }, { worker: { plugins: () => [own] }, build: { sourcemap: true } });
+    assertClean(text);
+    assert.match(text, /\/api\/__blazefw\/getUser/);
+  }
+  assert.ok(used > 0, "the app's worker plugin still runs");
+});
+
+test("an ordinary file that reads the environment can't enter the browser bundle", async () => {
+  const stops = /db\.ts reads the server's environment/;
+  await assert.rejects(site({ "main.tsx": `import { db } from "./db"; console.log(db);`, "db.ts": ENV_DB }), stops);
+  await assert.rejects(site({ "main.tsx": `console.log(import.meta.glob("./srv/*.ts", { eager: true }));`, "srv/db.ts": ENV_DB }), stops);
+  const text = await site({
+    "main.tsx": `import { a } from "./a"; console.log(a);`,
+    "a.ts": `export const a = [process.env.NODE_ENV, process.env.PUBLIC_URL];`,
+  }, { define: { "process.env.PUBLIC_URL": `"/shop"` } });
+  assert.match(text, /\/shop/);
+});
+
+test("define makes one variable public, not its neighbours", async () => {
+  const files = {
+    "App.blazefw.tsx": `import { db } from "./db";
+export async function getUser(id: string) { return db.query("SQLRULE" + id); }
+declare const h: any;
+export function App() { return <a href={process.env.DB} onClick={() => getUser("1")}>x</a>; }`,
+    "db.ts": ENV_DB.replace("env.DB", "env.DB_URL"),
+  };
+  const text = await site(files, { define: { "process.env.DB": `"/public"` } });
+  assertClean(text);
+  assert.match(text, /\/public/);
+  await assert.rejects(site(files, { define: { "process.env": "{}" } }), /`App` uses server code/);
+});
+
+test("a path that only another plugin can resolve is followed", async () => {
+  const paths = {
+    name: "tsconfig-paths",
+    resolveId(source, importer) {
+      return source.startsWith("@/") ? this.resolve(join(dirname(importer), "src", source.slice(2))) : null;
+    },
+  };
+  assertClean(await site({ "App.blazefw.tsx": useDb(`import { db } from "@/db";`), "src/db.ts": ENV_DB }, { plugins: [paths] }));
+});
+
+test("a query on the import doesn't switch the split off", async () => {
+  assertClean(await site({ "main.tsx": MAIN.replace("./App.blazefw", "./App.blazefw.tsx?v=2"), "App.blazefw.tsx": IN_FILE }));
+});
+
+test("a component's browser-only package can't stop the server", async () => {
+  const config = app({
+    ...FAKE_SERVER,
+    ...SERVED,
+    "main.tsx": MAIN + `\nimport "./Map.blazefw";`,
+    "Map.blazefw.tsx": `import { map } from "maps";
+const half = window.innerWidth / 2;
+const label = "w" + half;
+export async function places() { return process.env.X ?? "none"; }
+declare const h: any;
+export function Map() { return <p onClick={() => places()}>{map}{label}</p>; }`,
+    "node_modules/maps/package.json": `{"name":"maps","type":"module","main":"i.js"}`,
+    "node_modules/maps/i.js": `export const map = window.document.title;`,
+  });
+  await build(config);
+  await build({ ...config, plugins: [blazefw({ sync: false })], build: { ssr: true } });
+  await import(pathToFileURL(join(config.root, "dist-server", "server.mjs")).href);
+  const [, places] = globalThis.__started.calls.find(([n]) => n === "places");
+  assert.equal(await places(), "none");
+});

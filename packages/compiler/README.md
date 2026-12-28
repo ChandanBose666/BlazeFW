@@ -50,6 +50,13 @@ echo 'export function foo() { return window.x; }' | ./target/release/blazefw-com
 }
 ```
 
+Two flags let a build tool cover imports from other files:
+
+- `--server-imports '[{"source":"./db","names":["db"]}]'` names the imports that lead to server code (`"names": null` for all of them)
+- `--analyze` prints what an ordinary file imports and which of its exports are server code, instead of splitting it
+
+`@blazefw/compiler/wasm` offers the same as `compile(source, serverImports)` and `analyze(source, serverImports)`.
+
 ## Module structure
 
 ```

@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import type { RequestIdEnv } from "../middleware/request-id.js";
 import { getServerFn } from "../rpc/registry.js";
 
@@ -10,9 +11,26 @@ import { getServerFn } from "../rpc/registry.js";
  */
 export const rpc = new Hono<RequestIdEnv>();
 
+/** Largest request body in bytes. The arguments of a function call, not a file. */
+export const MAX_BODY_BYTES = 1024 * 1024;
+
+rpc.use(
+  bodyLimit({
+    maxSize: MAX_BODY_BYTES,
+    onError: (c) =>
+      c.json({ error: { message: "Request body too large", requestId: c.get("requestId") } }, 413),
+  }),
+);
+
 rpc.post("/:fnName", async (c) => {
   const fnName = c.req.param("fnName");
   const requestId = c.get("requestId");
+
+  // Another site's page can send a form or text/plain here with the visitor's
+  // cookies. For JSON the browser asks this server first, and it says no.
+  if (!/^application\/json\s*(;|$)/i.test(c.req.header("content-type") ?? "")) {
+    return c.json({ error: { message: "Send application/json", fn: fnName, requestId } }, 415);
+  }
 
   const fn = getServerFn(fnName);
   if (!fn) {

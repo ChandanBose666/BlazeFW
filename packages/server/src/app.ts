@@ -3,13 +3,24 @@ import { requestId, type RequestIdEnv } from "./middleware/request-id.js";
 import { requestLogger } from "./middleware/logging.js";
 import { health } from "./routes/health.js";
 import { rpc } from "./routes/rpc.js";
+import { site } from "./routes/static.js";
 import { registerDemoFunctions } from "./rpc/demo.js";
+
+export interface AppOptions {
+  /**
+   * Register the repository's demo function and the dev-only error route.
+   * @default true
+   */
+  demo?: boolean;
+  /** Folder with a built site to serve next to the RPC routes. */
+  site?: string;
+}
 
 /**
  * Assemble the BlazeFW server app. Pure — no listening socket, no env
  * reads beyond NODE_ENV gating — so tests can call `app.request()` directly.
  */
-export function createApp(): Hono<RequestIdEnv> {
+export function createApp({ demo = true, site: dir }: AppOptions = {}): Hono<RequestIdEnv> {
   const app = new Hono<RequestIdEnv>();
 
   app.use(requestId());
@@ -31,18 +42,20 @@ export function createApp(): Hono<RequestIdEnv> {
 
   app.route("/", health);
 
-  registerDemoFunctions();
+  if (demo) registerDemoFunctions();
   // Primary prefix matches the documented compiler contract (__blazefw);
   // __ultimate is a legacy alias from pre-rename planning docs. See README.
   app.route("/api/__blazefw", rpc);
   app.route("/api/__ultimate", rpc);
 
   // Dev-only route to exercise the error handler end to end.
-  if (process.env.NODE_ENV !== "production") {
+  if (demo && process.env.NODE_ENV !== "production") {
     app.get("/__boom", () => {
       throw new Error("deliberate test error from /__boom");
     });
   }
+
+  if (dir) app.route("/", site(dir));
 
   return app;
 }
