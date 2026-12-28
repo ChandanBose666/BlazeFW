@@ -7,7 +7,10 @@
  *                   document as a binary frame
  *  - On binary msg: server merges the delta, then broadcasts updated bytes
  *                   to all *other* clients watching the same document
- *  - On close:     client is removed from its room; doc GC'd if no peers remain
+ *  - Saved:        a client that added ?saved to the address gets a text frame
+ *                   {"saved":n} once its first n messages are in the file
+ *  - On close:     client is removed from its room. With nobody left, the document
+ *                   leaves memory, and stays in the file if there is one
  *
  * Each (collection, id) pair forms an independent "room" with its own
  * Automerge document and set of connected peers.
@@ -27,6 +30,8 @@ import {
   type Before,
   type SyncAccess,
 } from "./access.js";
+import { FileStore } from "./file-store.js";
+import { TooLarge } from "./measure.js";
 import {
   DEFAULT_MAX_DOCUMENT_BYTES,
   DocumentStore,
@@ -75,7 +80,13 @@ interface BaseOptions extends DocumentStoreLimits {
   recheckSeconds?: number;
   /** Connections at the same time. More are told to try later. Default: 10,000 */
   maxConnections?: number;
-  /** Where documents are kept. Default: in memory, until the last person leaves. */
+  /**
+   * Keep documents in this file, so that they are there after everyone has left
+   * and after a restart. The folder has to exist. One server per file.
+   * Without it or a `store`, a document is gone when the last person leaves.
+   */
+  file?: string | URL;
+  /** Your own place for documents, instead of `file`. */
   store?: SyncStore;
   /**
    * Called when something goes wrong on a connection.
@@ -114,6 +125,12 @@ interface Peer {
   sending: boolean;
   /** It changed again since. */
   stale: boolean;
+  /** It asked to hear when its messages are saved. */
+  wantsSaved: boolean;
+  /** Messages from this client. */
+  received: number;
+  /** How many of them it knows to be saved. */
+  confirmed: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -158,9 +175,9 @@ export class BlazeSyncServer {
     this.recheckMs = (options.recheckSeconds ?? 60) * 1000;
     if (!(this.recheckMs > 0)) throw new TypeError("[blazefw] sync: recheckSeconds must be more than 0");
     this.maxConnections = options.maxConnections ?? 10_000;
-    this.store = options.store ?? new DocumentStore(options);
     this.pathPrefix = pathPrefix.replace(/\/$/, "");
     this.onError = onError;
+    this.store = this.openStore(options);
 
     // What is only a little too big gets a rejection frame, which a client can
     // recover from. Past this the connection ends.
@@ -176,7 +193,11 @@ export class BlazeSyncServer {
         return;
       }
       this.wss.once("listening", resolve);
-      this.wss.on("error", reject);
+      this.wss.on("error", (err) => {
+        // Not listening, so whoever tries another port can have the file.
+        if (!server && this.store instanceof FileStore && !this.wss.address()) this.store.close();
+        reject(err);
+      });
     });
 
     this.wss.on("connection", (ws, req) => {
@@ -185,6 +206,26 @@ export class BlazeSyncServer {
         refuse(ws, 1011, "Internal error");
       });
     });
+  }
+
+  private openStore(options: BlazeSyncServerOptions): SyncStore {
+    const { file, store } = options;
+    if (file !== undefined) {
+      if (store) throw new TypeError("[blazefw] sync: `file` and `store` both say where documents go. Keep one of them");
+      const files = new FileStore(file, options, (cause, c, i) => this.report(cause, c, i));
+      files.onSaved = (documents) => {
+        for (const { collection, id } of documents) {
+          for (const peer of this.rooms.get(roomKey(collection, id)) ?? []) this.confirm(peer);
+        }
+      };
+      return files;
+    }
+    if (store) return store;
+    console.warn(
+      "[blazefw] sync: a document is gone when the last person leaves. Pass `file: 'sync.db'` to keep them, " +
+        "or `store: new DocumentStore()` if that is what you want.",
+    );
+    return new DocumentStore(options);
   }
 
   // ---------------------------------------------------------------------------
@@ -216,7 +257,18 @@ export class BlazeSyncServer {
     if (typeof access !== "string") return refuse(ws, access.code, access.reason);
     if (ws.readyState !== WebSocket.OPEN) return;
 
-    const peer: Peer = { ws, request, collection, id, access, sending: false, stale: false };
+    const peer: Peer = {
+      ws,
+      request,
+      collection,
+      id,
+      access,
+      sending: false,
+      stale: false,
+      wantsSaved: new URL(request.url).searchParams.has("saved"),
+      received: 0,
+      confirmed: -1,
+    };
     const key = roomKey(collection, id);
     const room = this.rooms.get(key) ?? new Set();
     this.rooms.set(key, room.add(peer));
@@ -226,6 +278,8 @@ export class BlazeSyncServer {
 
     // --- Send current snapshot to the newly connected client ---
     this.sendDocument(peer);
+    if (!room.has(peer)) return;
+    this.confirm(peer);
     this.scheduleRecheck(peer);
   }
 
@@ -297,10 +351,15 @@ export class BlazeSyncServer {
   // ---------------------------------------------------------------------------
 
   private handleMessage(peer: Peer, data: Buffer | ArrayBuffer | Buffer[]): void {
-    const { collection, id } = peer;
-    const room = this.rooms.get(roomKey(collection, id));
+    const room = this.rooms.get(roomKey(peer.collection, peer.id));
     if (!room?.has(peer)) return;
+    peer.received++;
+    this.mergeMessage(peer, room, data);
+    this.confirm(peer);
+  }
 
+  private mergeMessage(peer: Peer, room: Set<Peer>, data: Buffer | ArrayBuffer | Buffer[]): void {
+    const { collection, id } = peer;
     const bytes = new Uint8Array(Array.isArray(data) ? Buffer.concat(data) : data);
     if (bytes.length === 0) return;
 
@@ -325,6 +384,28 @@ export class BlazeSyncServer {
   }
 
   /**
+   * Tell a client how many of its messages are saved, once all of them are. A
+   * rejected one counts as well: it got its answer.
+   */
+  private confirm(peer: Peer): void {
+    if (!peer.wantsSaved || peer.confirmed === peer.received || peer.ws.readyState !== WebSocket.OPEN) return;
+    if (!this.isSaved(peer.collection, peer.id)) return;
+    peer.confirmed = peer.received;
+    peer.ws.send(JSON.stringify({ saved: peer.received }));
+  }
+
+  private isSaved(collection: string, id: string): boolean {
+    if (this.store instanceof FileStore) return this.store.isSaved(collection, id);
+    // Somebody's own store has kept a change when `merge` returns.
+    return !this.isMemoryOnly();
+  }
+
+  /** Not `instanceof`: a store of somebody's own may be built on this one. */
+  private isMemoryOnly(): boolean {
+    return this.store.constructor === DocumentStore;
+  }
+
+  /**
    * Every frame is the whole document, so a client that reads slowly can skip
    * the ones in between. Queueing them would fill the server's memory.
    */
@@ -337,7 +418,11 @@ export class BlazeSyncServer {
     try {
       bytes ??= this.store.getBytes(peer.collection, peer.id);
     } catch (err) {
-      return this.report(err, peer.collection, peer.id);
+      // It can't be read, or there is no room for it now. The client tries again.
+      this.report(err, peer.collection, peer.id);
+      this.handleClose(peer);
+      const full = err instanceof TooLarge;
+      return refuse(peer.ws, full ? 1013 : 1011, full ? "Too many documents are open" : "Internal error");
     }
     peer.sending = true;
     peer.ws.send(bytes, () => {
@@ -354,7 +439,7 @@ export class BlazeSyncServer {
     const room = this.rooms.get(key);
     if (!room?.delete(peer) || room.size > 0) return;
 
-    // GC the document if no peers remain for this collection/id
+    // Nobody needs it in memory now.
     this.rooms.delete(key);
     try {
       this.store.delete(peer.collection, peer.id);
@@ -426,11 +511,34 @@ export class BlazeSyncServer {
   }
 
   /**
-   * Close the server and all connected WebSockets.
+   * Delete a document for good, for example when its owner closes their account.
+   * Pages that have it open are disconnected and stop trying. `before` decides
+   * whether they may start it again.
+   */
+  async deleteDocument(collection: string, id: string): Promise<void> {
+    if (this.store instanceof FileStore) this.store.erase(collection, id);
+    else if (this.isMemoryOnly()) this.store.delete(collection, id);
+    else throw new TypeError("[blazefw] sync: this server has a `store` of its own. Delete the document there");
+    for (const peer of this.rooms.get(roomKey(collection, id)) ?? []) {
+      this.handleClose(peer);
+      refuse(peer.ws, 4410, "Deleted");
+    }
+  }
+
+  /**
+   * Close all connections and the server, and save what isn't saved yet.
+   * Rejects when that fails.
    */
   close(): Promise<void> {
     return new Promise((resolve, reject) => {
-      // Close all connections first
+      if (this.store instanceof FileStore) {
+        try {
+          this.store.close();
+        } catch (err) {
+          reject(err);
+        }
+      }
+      for (const room of [...this.rooms.values()]) for (const peer of [...room]) this.handleClose(peer);
       for (const ws of this.wss.clients) ws.terminate();
 
       this.wss.close((err) => {

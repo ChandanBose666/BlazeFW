@@ -1,5 +1,5 @@
 /**
- * DocumentStore — in-memory persistence for CRDT documents.
+ * DocumentStore — CRDT documents in memory. FileStore adds the file.
  *
  * Holds one Automerge document per (collection, id) pair.
  * The stored value is always the *merged* binary representation —
@@ -34,13 +34,19 @@ export interface DocumentStoreLimits {
 export const DEFAULT_MAX_DOCUMENT_BYTES = 32_000_000;
 export const DEFAULT_MAX_TOTAL_BYTES = 128_000_000;
 
-type Doc = Automerge.Doc<Record<string, unknown>>;
+export type Doc = Automerge.Doc<Record<string, unknown>>;
+
+export interface Entry {
+  doc: Doc;
+  /** What it takes in memory, roughly. */
+  bytes: number;
+}
 
 export class DocumentStore implements SyncStore {
-  private docs = new Map<string, { doc: Doc; bytes: number }>();
-  private total = 0;
+  protected docs = new Map<string, Entry>();
+  protected total = 0;
   private readonly maxDocument: number;
-  private readonly maxTotal: number;
+  protected readonly maxTotal: number;
 
   constructor(limits: DocumentStoreLimits = {}) {
     this.maxDocument = limits.maxDocumentBytes ?? DEFAULT_MAX_DOCUMENT_BYTES;
@@ -48,15 +54,24 @@ export class DocumentStore implements SyncStore {
   }
 
   /** Not `a/b`: collection "a/b" with id "c" is another document than "a" with "b/c". */
-  private key(collection: string, id: string): string {
+  protected key(collection: string, id: string): string {
     return JSON.stringify([collection, id]);
   }
 
-  private entry(collection: string, id: string) {
+  protected entry(collection: string, id: string): Entry {
     const key = this.key(collection, id);
     let entry = this.docs.get(key);
-    if (!entry) this.docs.set(key, (entry = { doc: Automerge.init(), bytes: 0 }));
+    if (!entry) {
+      entry = this.open(collection, id);
+      this.docs.set(key, entry);
+      this.total += entry.bytes;
+    }
     return entry;
+  }
+
+  /** A document that isn't in memory. */
+  protected open(_collection: string, _id: string): Entry {
+    return { doc: Automerge.init(), bytes: 0 };
   }
 
   /**

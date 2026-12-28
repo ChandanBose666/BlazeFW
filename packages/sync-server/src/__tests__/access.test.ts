@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "@jest/globals";
+import { afterEach, describe, expect, it, jest } from "@jest/globals";
 import * as Automerge from "@automerge/automerge";
 import { createServer } from "node:http";
 import { connect as connectTcp, type AddressInfo } from "node:net";
@@ -7,6 +7,9 @@ import { attachSyncServer, BlazeSyncServer, Refused, type BlazeSyncServerOptions
 
 type Data = { text?: string };
 type Options = Partial<Omit<BlazeSyncServerOptions, "before" | "public">> & Pick<BlazeSyncServerOptions, "before" | "public">;
+
+// These servers keep nothing, and say so.
+jest.spyOn(console, "warn").mockImplementation(() => {});
 
 let server: BlazeSyncServer | undefined;
 const errors: string[] = [];

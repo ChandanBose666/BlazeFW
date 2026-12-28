@@ -27,7 +27,7 @@ export type SyncState = Record<string, string>;
 export type SyncStatus = "connecting" | "connected" | "offline" | "refused";
 
 export interface SessionEvents {
-  onChange(state: SyncState, status: SyncStatus): void;
+  onChange(state: SyncState, status: SyncStatus, saved: boolean): void;
   onRollback(keys: string[]): void;
   /** `true` when the app has a handler for it. */
   onError(err: Error): boolean;
@@ -51,6 +51,8 @@ interface Connection {
   socket: WebSocket;
   /** The server's document has arrived on this connection. */
   greeted: boolean;
+  /** Messages sent on it. The server says how many of them are saved. */
+  sent: number;
 }
 
 export class SyncSession {
@@ -66,6 +68,8 @@ export class SyncSession {
   private confirmed?: Uint8Array;
   /** Keys written since then. */
   private pending = new Set<string>();
+  /** The server has said that every write made here is in its file. */
+  private saved = false;
 
   private connection?: Connection;
   private closed = false;
@@ -83,6 +87,7 @@ export class SyncSession {
 
   update(key: string, value: string): void {
     if (this.closed || this.status === "refused") return;
+    this.saved = false;
     if (!this.doc) {
       this.early.set(key, value);
       return this.changed();
@@ -91,8 +96,14 @@ export class SyncSession {
     this.pending.add(key);
     this.changed();
     // Before the greeting there is no need: what the server lacks is sent then.
-    const { socket, greeted } = this.connection ?? {};
-    if (greeted && socket!.readyState === WebSocket.OPEN) socket!.send(this.doc.save());
+    if (this.connection?.greeted) this.send(this.connection, this.doc);
+  }
+
+  private send(connection: Connection, doc: CrdtDoc): void {
+    // Counted even when it's too late: this connection can't confirm it then.
+    connection.sent++;
+    this.saved = false;
+    if (connection.socket.readyState === WebSocket.OPEN) connection.socket.send(doc.save());
   }
 
   close(): void {
@@ -112,7 +123,7 @@ export class SyncSession {
     this.status = status;
     if (this.closed) return;
     const state = this.doc ? docToState(this.doc) : Object.fromEntries(this.early);
-    this.events.onChange(state, status);
+    this.events.onChange(state, status, this.saved);
   }
 
   private async start(): Promise<void> {
@@ -136,8 +147,10 @@ export class SyncSession {
 
   // Runs again after a drop. The local doc lives on, with any unsent writes.
   private connect(): void {
-    const socket = new WebSocket(this.url);
-    const connection: Connection = { socket, greeted: false };
+    // `saved` asks the server to say when a write is in its file. One from
+    // before it could do that ignores the question.
+    const socket = new WebSocket(`${this.url}?saved`);
+    const connection: Connection = { socket, greeted: false, sent: 0 };
     this.connection = connection;
     socket.binaryType = "arraybuffer";
 
@@ -152,7 +165,9 @@ export class SyncSession {
       }));
 
     socket.onmessage = (event: MessageEvent) => {
-      if (this.closed || !(event.data instanceof ArrayBuffer)) return;
+      if (this.closed) return;
+      if (typeof event.data === "string") return next(async () => this.confirm(event.data, connection));
+      if (!(event.data instanceof ArrayBuffer)) return;
       const bytes = new Uint8Array(event.data);
       return next(() => (isRejectionFrame(bytes) ? this.rollBack() : this.receive(bytes, connection)));
     };
@@ -176,10 +191,20 @@ export class SyncSession {
   private refused({ code, reason }: CloseEvent): void {
     const lost = [...this.early.keys()];
     this.early.clear();
+    this.saved = false;
     this.changed("refused");
     if (lost.length > 0) this.events.onRollback(lost);
     const message = `[blazefw] sync refused ${this.url}: ${reason || "no reason given"} (${code})`;
     if (!this.events.onError(new Error(message))) console.error(message);
+  }
+
+  /** `{"saved":2}`: the server has the first two messages of this connection in its file. */
+  private confirm(text: string, connection: Connection): void {
+    const { saved } = JSON.parse(text) as { saved?: unknown };
+    if (this.saved || !connection.greeted || saved !== connection.sent) return;
+    if (connection !== this.connection || this.status !== "connected") return;
+    this.saved = true;
+    this.changed();
   }
 
   /** The server's whole document. No bytes at all means an empty one. */
@@ -202,20 +227,20 @@ export class SyncSession {
       const first = !connection.greeted;
       connection.greeted = true;
       this.delay = RECONNECT_MIN_MS;
-      // It may have closed while this frame was waiting its turn.
-      const { socket } = connection;
-      this.changed(socket.readyState === WebSocket.OPEN ? "connected" : this.status);
 
       // Send what this server hasn't seen: writes made while there was no
       // connection, or everything if it restarted with an empty document.
+      const { socket } = connection;
       const state = docToState(doc);
       if (
         first &&
         socket.readyState === WebSocket.OPEN &&
         Object.keys(state).some((key) => server.get(key) !== state[key])
       ) {
-        socket.send(doc.save());
+        this.send(connection, doc);
       }
+      // It may have closed while this frame was waiting its turn.
+      this.changed(socket.readyState === WebSocket.OPEN ? "connected" : this.status);
       if (lost.length > 0) this.events.onRollback(lost);
     } finally {
       server.free();
