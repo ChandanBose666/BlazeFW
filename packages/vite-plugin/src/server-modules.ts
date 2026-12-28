@@ -15,7 +15,9 @@ export const SERVER_MODULES = [
   "@aws-sdk", "resend", "@neondatabase/serverless", "@planetscale/database",
   "@libsql/client",
   "fs", "path", "os", "child_process", "crypto", "net", "http", "https",
-  "stream",
+  "stream", "async_hooks", "cluster", "dgram", "dns", "http2", "inspector",
+  "module", "perf_hooks", "readline", "repl", "tls", "v8", "vm",
+  "worker_threads", "zlib",
 ];
 
 /** Whole package names only: `pg/lib/x` matches, `path-to-regexp` does not. */
@@ -24,5 +26,8 @@ export function matchesPackage(source: string, names: readonly string[]): boolea
 }
 
 export function isServerModule(source: string): boolean {
-  return source.startsWith("node:") || matchesPackage(source, SERVER_MODULES);
+  // `process/browser` is the stand-in for browsers, so only the bare name counts.
+  return (
+    source.startsWith("node:") || source === "process" || matchesPackage(source, SERVER_MODULES)
+  );
 }

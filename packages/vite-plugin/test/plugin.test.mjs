@@ -301,7 +301,8 @@ test("the server module list matches the compiler's", () => {
   );
   const body = rs.match(/SERVER_IMPORT_TRIGGERS: &\[&str\] = &\[([^\]]*)\]/)[1];
   assert.deepEqual([...body.matchAll(/"([^"]+)"/g)].map((m) => m[1]), SERVER_MODULES);
-  assert.ok(isServerModule("node:sqlite") && isServerModule("mysql2/promise"));
+  assert.ok(["node:sqlite", "mysql2/promise", "process", "dns/promises"].every(isServerModule));
+  assert.ok(!isServerModule("process/browser"));
   assert.ok(!isServerModule("path-to-regexp"));
 });
 
@@ -406,4 +407,88 @@ test("an app with its own --ssr entry is left alone", async () => {
   const config = app({ "entry.ts": `export const mine = 1;` });
   await build({ ...config, build: { ssr: "entry.ts" } });
   assert.deepEqual(readdirSync(join(config.root, "dist")), ["entry.mjs"]);
+});
+
+// --- ways around the split that once worked ---------------------------------
+
+const ENV_DB = `const url = process.env.DB ?? "${SECRET}"; export const db = { query: (q: string) => url + q };`;
+const IN_FILE = `const url = process.env.DB ?? "${SECRET}";
+export async function getUser(id: string) { return url + "SQLRULE" + id; }
+${COMPONENT}`;
+
+/** Builds a site and returns every published file as text, inline source maps decoded. */
+async function site(files, extra = {}) {
+  const config = app({ "index.html": `<script type="module" src="/main.tsx"></script>`, "main.tsx": MAIN, ...files });
+  await build({ ...config, ...extra, plugins: [...(extra.plugins ?? []), ...config.plugins] });
+  const assets = join(config.root, "dist", "assets");
+  return readdirSync(assets)
+    .map((f) => readFileSync(join(assets, f), "utf8"))
+    .join("\n")
+    .replace(/base64,([\w+/=]+)/g, (_, b) => Buffer.from(b, "base64").toString());
+}
+const assertClean = (text) => assert.ok(!/hunter2|SQLRULE/.test(text), "server code was published");
+
+for (const sourcemap of [true, "inline", "hidden"]) {
+  test(`source maps show the browser half only: ${sourcemap}`, async () => {
+    const text = await site({ "App.blazefw.tsx": `// was: ${SECRET}\n${IN_FILE}` }, { build: { sourcemap } });
+    assert.match(text, /sourcesContent/);
+    assertClean(text);
+  });
+}
+
+test("web workers are split too, next to the app's own worker plugins", async () => {
+  const worker = {
+    "w.ts": `import { getUser } from "./Api.blazefw"; getUser("1").then(postMessage);`,
+    "Api.blazefw.ts": IN_FILE.replace(COMPONENT, ""),
+  };
+  let used = 0;
+  const own = { name: "own", transform() { used++; } };
+  for (const main of [
+    `new Worker(new URL("./w.ts", import.meta.url), { type: "module" });`,
+    `import W from "./w?worker"; new W();`,
+  ]) {
+    const text = await site({ "main.tsx": main, ...worker }, { worker: { plugins: () => [own] }, build: { sourcemap: true } });
+    assertClean(text);
+    assert.match(text, /\/api\/__blazefw\/getUser/);
+  }
+  assert.ok(used > 0, "the app's worker plugin still runs");
+});
+
+test("an ordinary file that reads the environment can't enter the browser bundle", async () => {
+  const stops = /db\.ts reads the server's environment/;
+  await assert.rejects(site({ "main.tsx": `import { db } from "./db"; console.log(db);`, "db.ts": ENV_DB }), stops);
+  await assert.rejects(site({ "main.tsx": `console.log(import.meta.glob("./srv/*.ts", { eager: true }));`, "srv/db.ts": ENV_DB }), stops);
+  const text = await site({
+    "main.tsx": `import { a } from "./a"; console.log(a);`,
+    "a.ts": `export const a = [process.env.NODE_ENV, process.env.PUBLIC_URL];`,
+  }, { define: { "process.env.PUBLIC_URL": `"/shop"` } });
+  assert.match(text, /\/shop/);
+});
+
+test("define makes one variable public, not its neighbours", async () => {
+  const files = {
+    "App.blazefw.tsx": `import { db } from "./db";
+export async function getUser(id: string) { return db.query("SQLRULE" + id); }
+declare const h: any;
+export function App() { return <a href={process.env.DB} onClick={() => getUser("1")}>x</a>; }`,
+    "db.ts": ENV_DB.replace("env.DB", "env.DB_URL"),
+  };
+  const text = await site(files, { define: { "process.env.DB": `"/public"` } });
+  assertClean(text);
+  assert.match(text, /\/public/);
+  await assert.rejects(site(files, { define: { "process.env": "{}" } }), /`App` uses server code/);
+});
+
+test("a path that only another plugin can resolve is followed", async () => {
+  const paths = {
+    name: "tsconfig-paths",
+    resolveId(source, importer) {
+      return source.startsWith("@/") ? this.resolve(join(dirname(importer), "src", source.slice(2))) : null;
+    },
+  };
+  assertClean(await site({ "App.blazefw.tsx": useDb(`import { db } from "@/db";`), "src/db.ts": ENV_DB }, { plugins: [paths] }));
+});
+
+test("a query on the import doesn't switch the split off", async () => {
+  assertClean(await site({ "main.tsx": MAIN.replace("./App.blazefw", "./App.blazefw.tsx?v=2"), "App.blazefw.tsx": IN_FILE }));
 });

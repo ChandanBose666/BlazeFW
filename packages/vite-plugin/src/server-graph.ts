@@ -17,8 +17,8 @@ const HARD_BUILTINS = new Set([
 /** Stop looking through a package after this many files. */
 const MAX_PACKAGE_FILES = 1500;
 
-const SOURCE_FILE = /\.[cm]?[jt]sx?$/;
-const IN_NODE_MODULES = /[\\/]node_modules[\\/]/;
+export const SOURCE_FILE = /\.[cm]?[jt]sx?$/;
+export const IN_NODE_MODULES = /[\\/]node_modules[\\/]/;
 const LOADS =
   /(?:\bfrom|\bimport|(\brequire)\s*\(|\bimport\s*\()\s*["']([^"'\n]+)["']/g;
 /** Vite leaves `require` alone in these, so a browser never loads what it names. */
@@ -58,6 +58,8 @@ export class ServerGraph {
     resolve: Resolve,
     private readonly isSliced: (file: string) => boolean,
     private readonly options: PackageOptions = {},
+    /** Hides what `define` replaces, so it doesn't count as the environment. */
+    private readonly hideConstants: (code: string) => string = (code) => code,
   ) {
     // Vite's resolver throws for ids that only another plugin knows, such as
     // Vite's own `vite/modulepreload-polyfill`. Those are not our business.
@@ -68,6 +70,7 @@ export class ServerGraph {
   async serverImports(
     file: string,
     code: string,
+    resolveWithPlugins?: Resolve,
   ): Promise<{ known: ServerImport[]; files: string[] }> {
     const files = new Map<string, AppFile>();
     const queue: [string, string][] = [[file, code]];
@@ -77,11 +80,11 @@ export class ServerGraph {
       const edges = new Map<string, string | null>();
       files.set(path, { code: text, analysis, edges });
       for (const source of analysis.imports) {
-        const target = await this.follow(source, path);
+        const target = await this.follow(source, path, resolveWithPlugins);
         if (target === undefined) continue;
         edges.set(source, target);
         if (target !== null && !files.has(target) && !queue.some(([p]) => p === target)) {
-          queue.push([target, readFileSync(target, "utf8")]);
+          queue.push([target, this.hideConstants(readFileSync(target, "utf8"))]);
         }
       }
     }
@@ -125,16 +128,37 @@ export class ServerGraph {
   }
 
   /** `null`: server package. A path: one of the app's own files. Else `undefined`. */
-  private async follow(source: string, importer: string): Promise<string | null | undefined> {
+  private async follow(
+    source: string,
+    importer: string,
+    resolveWithPlugins?: Resolve,
+  ): Promise<string | null | undefined> {
     if (matchesPackage(source, this.options.browser ?? [])) return undefined;
     if (isServerModule(source) || matchesPackage(source, this.options.server ?? [])) return null;
-    const path = (await this.resolve(source, importer))?.split("?")[0];
+    // Vite's own resolver knows `resolve.alias`, but not what a plugin such as
+    // vite-tsconfig-paths adds.
+    const id =
+      (await this.resolve(source, importer)) ?? (await resolveWithPlugins?.(source, importer));
+    const path = id?.split("?")[0];
     if (!path || !isAbsolute(path) || !SOURCE_FILE.test(path) || !existsSync(path)) {
       return undefined;
     }
     if (IN_NODE_MODULES.test(path)) return (await this.isServerEntry(path)) ? null : undefined;
     // Another .blazefw file is split as well: importing it only brings stubs.
     return this.isSliced(path) ? undefined : path;
+  }
+
+  /**
+   * Does an ordinary file that the browser is about to get read the server's
+   * environment? Server packages are stopped where they are imported.
+   */
+  async readsEnvironment(source: string): Promise<boolean> {
+    const code = this.hideConstants(source);
+    if (!/\b(?:process|Deno|Bun)\b/.test(code)) return false;
+    const imports = (await this.analyze(code, [])).imports;
+    // Only the file itself counts here, not what it imports.
+    const own = imports.map((source) => ({ source, names: null, browser: true }));
+    return (await this.analyze(code, own)).has_server_code;
   }
 
   private analyze(code: string, known: ServerImport[]): Promise<Analysis> {
