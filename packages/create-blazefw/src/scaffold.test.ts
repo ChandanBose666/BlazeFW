@@ -132,6 +132,22 @@ describe('scaffold — package.json', () => {
 });
 
 describe('scaffold — generated app', () => {
+  it('has text you can read on its own background (WCAG AA, 4.5 to 1)', () => {
+    const { appComponent, read } = run(['sync']);
+    const html = read('index.html');
+    const color = (name: string) => new RegExp(`--blazefw-${name}: (#\\w{6})`).exec(html)![1]!;
+    const light = (hex: string) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
+      .map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4))
+      .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i]!, 0);
+    const ratio = (a: string, b: string) => { const [x, y] = [light(a), light(b)]; return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
+    const body = /body \{[^}]*[ ;]color: (#\w{6})/.exec(html)?.[1];
+    assert.ok(body, 'body sets no text color, so text is black on a dark page');
+    for (const behind of [color('background'), color('surface')])
+      for (const text of [body, color('primary'), color('muted-fg')]) assert.ok(ratio(text, behind) >= 4.5, `${text} on ${behind}`);
+    for (const name of ['primary', 'danger']) assert.ok(ratio(color(`${name}-fg`), color(name)) >= 4.5, name);
+    assert.doesNotMatch(appComponent, /color="muted"/);
+  });
+
   it('is branded BlazeFW (no legacy "ultimate"/"nexus" names)', () => {
     const { appComponent } = run(['sync']);
     assert.match(appComponent, /Powered by BlazeFW/);
