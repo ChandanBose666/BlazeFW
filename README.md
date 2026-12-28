@@ -840,13 +840,13 @@ If you skip a pillar at creation time, add it any time with:
 
 ```bash
 # Add a single pillar
-npx blazefw add sync
+npx -p create-blazefw blazefw add sync
 
 # Add multiple at once
-npx blazefw add snapshot a11y
+npx -p create-blazefw blazefw add snapshot a11y
 
 # Or let it prompt you interactively
-npx blazefw add
+npx -p create-blazefw blazefw add
 ```
 
 The `add` command auto-detects your package manager (pnpm → yarn → npm), copies the feature's template files into your project, merges the new deps into `package.json`, and runs install — without touching any existing files.

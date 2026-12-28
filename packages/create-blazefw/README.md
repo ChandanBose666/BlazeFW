@@ -82,12 +82,14 @@ my-app/
 
 ```bash
 # From your project root
-blazefw add sync        # adds @blazefw/core + @blazefw/crdt + sync server
-blazefw add sidecar     # adds @blazefw/sidecar
-blazefw add inspector   # adds @blazefw/inspector
-blazefw add snapshot    # adds @blazefw/snapshot
-blazefw add a11y        # adds @blazefw/a11y + blazefw-a11y
+npx -p create-blazefw blazefw add sync        # adds @blazefw/core + @blazefw/crdt + sync server
+npx -p create-blazefw blazefw add sidecar     # adds @blazefw/sidecar
+npx -p create-blazefw blazefw add inspector   # adds @blazefw/inspector
+npx -p create-blazefw blazefw add snapshot    # adds @blazefw/snapshot
+npx -p create-blazefw blazefw add a11y        # adds @blazefw/a11y + blazefw-a11y
 ```
+
+> Keep the `-p create-blazefw`. The npm package called just `blazefw` is somebody else's project.
 
 The `add` command:
 - Auto-detects your package manager (pnpm → yarn → npm)
