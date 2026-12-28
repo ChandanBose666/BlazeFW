@@ -11,7 +11,7 @@ A high-performance JavaScript framework with a Rust compiler core. It aims to:
 ```
 BlazeFW/
 ├── apps/
-│   └── web/                  # Vite dev app (future: demo/docs site)
+│   └── web/                  # The live demo: one .blazefw.tsx file, its two halves, and the call between them
 ├── packages/
 │   ├── compiler/             # Rust crate — SWC-based AST analysis + WASM output
 │   ├── crdt/                 # Rust crate — Automerge CRDT compiled to WASM (@blazefw/crdt)
@@ -295,7 +295,8 @@ All four tasks of Phase 6 (Accessibility Layer) are done:
 - `build` depends on `^build` — upstream packages build first
 - `dev` depends on `^build` + persistent/uncached — compiler builds before Vite starts
 - `outputs: ["dist/**", "pkg/**"]` — caches both TS and WASM build artifacts
-- `apps/web` declares `@blazefw/compiler: workspace:*` — this is what tells Turbo the dependency edge
+- `outputs` also lists `dist-server/**`: without it a cached build would leave the demo's server half out, and `api/rpc.ts` couldn't be bundled
+- `apps/web` takes `@blazefw/*` from npm (`npm:` specifiers), because Vercel has no Rust to build the compiler with. So changes to the packages reach the demo only after a release and a version bump there
 
 ## Environment Notes
 - User is on Windows 11, uses Git Bash (MINGW64) inside VS Code

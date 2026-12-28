@@ -1,6 +1,6 @@
 # BlazeFW
 
-> A high-performance JavaScript framework with a Rust compiler core — write once, render everywhere.
+> Write server and browser code in one file. BlazeFW's Rust compiler works out which is which and sends only the browser half to the browser.
 
 BlazeFW eliminates entire categories of boilerplate by making the infrastructure invisible. Three pillars drive the design:
 
@@ -59,7 +59,7 @@ BlazeFW/
 │   ├── snapshot/      ← React Error Boundary with time-travel restore via ring buffer
 │   └── a11y/          ← Accessibility runtime utilities, test helpers, blazefw-a11y CLI
 └── apps/
-    └── web/           ← Vite demo/dev app (wired to @blazefw/vite-plugin)
+    └── web/           ← the live demo: one file, its two halves, and the call between them
 ```
 
 ---
@@ -830,7 +830,8 @@ template yet; add them to a project by hand.
 The generated project includes:
 
 - `vite.config.ts` wired to `@blazefw/vite-plugin`
-- `src/App.blazefw.tsx` — a Dashboard component using semantic primitives, showing a live counter and cards for each active pillar
+- `src/App.blazefw.tsx` — a page using semantic primitives, with a counter, cards for each active pillar, and a server function in the same file
+- `build` and `start` scripts: the site in `dist/`, its server in `dist-server/`, and one command to run both
 - Per-feature template files (`sync-server.js`, `sidecar-init.ts`, `SnapshotWrapper.tsx`, `a11y-setup.tsx`, etc.)
 - A `package.json` with exactly the deps needed for the chosen features — nothing extra
 
@@ -858,7 +859,7 @@ The `add` command auto-detects your package manager (pnpm → yarn → npm), cop
 ```
 BlazeFW/
 ├── apps/
-│   └── web/                   Vite dev / demo app
+│   └── web/                   The live demo, built with the released packages
 ├── packages/
 │   ├── compiler/              Rust crate — SWC AST analysis + blazefw-compiler CLI binary
 │   ├── vite-plugin/           @blazefw/vite-plugin — Vite integration
@@ -958,7 +959,8 @@ cd packages/sidecar   && pnpm test    # Sidecar Worker              (49 tests)
 cd packages/inspector && pnpm test    # BlazeFW Inspector           (59 tests)
 cd packages/snapshot  && pnpm test    # Snapshot Boundary           (39 tests)
 cd packages/a11y      && pnpm test    # Accessibility Layer         (124 tests)
-cd packages/create-blazefw && pnpm test  # Scaffolder                (17 tests)
+cd packages/create-blazefw && pnpm test  # Scaffolder                (21 tests)
+cd apps/web           && pnpm test    # The live demo               (6 tests)
 ```
 
 > **Windows note:** `cargo` is not on Git Bash's PATH by default. Either run Rust commands in Windows CMD, or add `export PATH="/c/Users/$USER/.cargo/bin:$PATH"` to your `~/.bashrc`.
@@ -980,7 +982,15 @@ The repository is connected to Vercel's Git integration — every push to `main`
 npx vercel --prod
 ```
 
-Live deployment: [blazefw.vercel.app](https://blazefw.vercel.app)
+Live deployment: [blazefw.vercel.app](https://blazefw.vercel.app). It shows one file,
+[`Ticket.blazefw.tsx`](apps/web/src/Ticket.blazefw.tsx), next to the two halves the
+compiler made of it, and lets you call the server function.
+
+The demo (`apps/web`) uses the released `@blazefw/*` packages from npm, not the ones
+in this repository: Vercel has no Rust to build the compiler with. Its server half
+is the output of `vite build --ssr`, run as a Vercel Function (`api/rpc.ts`). That is
+for the demo only. For your own app, run the built server as a long-running process
+([ADR-001](docs/adr/ADR-001-blazefw-runtime-model.md)).
 
 **For static-only apps** (no real-time sync):
 
