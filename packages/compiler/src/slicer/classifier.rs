@@ -7,6 +7,7 @@ use swc_core::ecma::visit::{Visit, VisitMutWith, VisitWith};
 use crate::scanner::CapabilityScanner;
 use crate::secret_scanner::{str_value, SecretScanner};
 use crate::triggers::is_server_module;
+use super::browser_checks::{guarded_call, is_guard, CallImports, Calls};
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -53,23 +54,41 @@ pub struct ServerImport {
     /// The developer says this one is fine in a browser, whatever the lists say.
     #[serde(default)]
     pub browser: bool,
+    /// Not server code itself: these names are functions that call the server,
+    /// from another `.blazefw` file or through an ordinary one.
+    #[serde(default)]
+    pub calls: bool,
 }
 
 /// Which imported names are server code: the built-in list plus `ServerImport`s.
 pub(crate) struct ServerImports {
     known: HashMap<String, Option<HashSet<String>>>,
     browser: HashSet<String>,
+    calls: CallImports,
 }
 
 impl ServerImports {
     pub fn new(known: &[ServerImport]) -> Self {
-        Self {
-            known: known
+        let names = |calls: bool| {
+            known
                 .iter()
-                .filter(|k| !k.browser)
+                .filter(|k| !k.browser && k.calls == calls)
                 .map(|k| (k.source.clone(), k.names.as_ref().map(|n| n.iter().cloned().collect())))
-                .collect(),
+                .collect()
+        };
+        Self {
+            known: names(false),
             browser: known.iter().filter(|k| k.browser).map(|k| k.source.clone()).collect(),
+            calls: names(true),
+        }
+    }
+
+    /// Does `import { name } from source` call the server?
+    fn calls_server(&self, source: &str, name: &str) -> bool {
+        match self.calls.get(source) {
+            Some(Some(names)) => names.contains(name),
+            Some(None) => true,
+            None => false,
         }
     }
 
@@ -132,6 +151,8 @@ pub(crate) struct ItemInfo {
     hook: bool,
     /// A function that returns UI. Its result cannot travel over an RPC call.
     pub component: bool,
+    /// `class X extends Component`, `memo(...)`, `forwardRef(...)`.
+    wrapped_component: bool,
     returns: Returns,
     /// The server imports it uses, spelled out for error messages.
     via: Vec<String>,
@@ -378,6 +399,39 @@ fn is_class(item: &ModuleItem) -> bool {
     )
 }
 
+/// A component that isn't a plain function.
+fn is_wrapped_component(item: &ModuleItem) -> bool {
+    fn last_name(expr: &Expr) -> Option<&str> {
+        match unwrap_expr(expr) {
+            Expr::Ident(i) => Some(i.sym.as_ref()),
+            Expr::Member(m) => m.prop.as_ident().map(|p| p.sym.as_ref()),
+            _ => None,
+        }
+    }
+    let class = |c: &Class| {
+        let base = c.super_class.as_deref().and_then(last_name);
+        matches!(base, Some("Component" | "PureComponent"))
+    };
+    let wrapped = |e: &Expr| {
+        matches!(unwrap_expr(e), Expr::Call(CallExpr { callee: Callee::Expr(f), .. })
+            if matches!(last_name(f), Some("memo" | "forwardRef")))
+    };
+    let decl = |d: &Decl| match d {
+        Decl::Class(c) => class(&c.class),
+        Decl::Var(v) => v.decls.iter().any(|d| d.init.as_deref().is_some_and(wrapped)),
+        _ => false,
+    };
+    match item {
+        ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(e)) => decl(&e.decl),
+        ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultDecl(e)) => {
+            matches!(&e.decl, DefaultDecl::Class(c) if class(&c.class))
+        }
+        ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultExpr(e)) => wrapped(&e.expr),
+        ModuleItem::Stmt(Stmt::Decl(d)) => decl(d),
+        _ => false,
+    }
+}
+
 /// What a call to a function hands back, before anything is awaited.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Returns {
@@ -490,6 +544,29 @@ fn server_import_names(module: &Module, known: &ServerImports) -> HashMap<String
             };
             if server {
                 names.insert(local.sym.to_string(), source.clone());
+            }
+        }
+    }
+    names
+}
+
+/// Local names bound by imports of functions that call the server.
+fn call_import_names(module: &Module, known: &ServerImports) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for item in &module.body {
+        let ModuleItem::ModuleDecl(ModuleDecl::Import(i)) = item else { continue };
+        let source = str_value(&i.src);
+        for s in &i.specifiers {
+            let (local, calls) = match s {
+                ImportSpecifier::Named(n) => {
+                    let name = n.imported.as_ref().map_or(n.local.sym.to_string(), export_name);
+                    (&n.local, known.calls_server(&source, &name))
+                }
+                ImportSpecifier::Default(d) => (&d.local, known.calls_server(&source, "default")),
+                ImportSpecifier::Namespace(n) => (&n.local, known.calls.contains_key(&source)),
+            };
+            if calls {
+                names.insert(local.sym.to_string());
             }
         }
     }
@@ -614,6 +691,7 @@ impl Classifier {
                     ui,
                     hook: usage.hook,
                     component,
+                    wrapped_component: usage.jsx && is_wrapped_component(item),
                     returns,
                     class: is_class(item),
                 }
@@ -653,7 +731,10 @@ impl Classifier {
         }
 
         // Nothing renders on the server yet, so a page could never show it.
-        for item in items.iter().filter(|i| may_cross && i.server && i.component && i.exported) {
+        for item in items
+            .iter()
+            .filter(|i| may_cross && i.server && i.exported && (i.component || i.wrapped_component))
+        {
             if !(item.client || item.hook) {
                 errors.push(BoundaryError {
                     message: format!(
@@ -742,6 +823,10 @@ impl Classifier {
             }
         }
 
+        if may_cross {
+            errors.extend(skippable_checks(module, &items, top, call_import_names(module, known)));
+        }
+
         // In the browser every server function returns a promise. TypeScript sees
         // the function as written, so it has to say so there too.
         for (i, item) in items.iter().enumerate().filter(|_| may_cross) {
@@ -755,9 +840,27 @@ impl Classifier {
                 Returns::Stream => "is a generator, and a call to the server brings back one value. Return a list",
             };
             let way_out = if item.exported { ", or don't export it if only the server uses it" } else { "" };
-            errors.push(BoundaryError {
-                message: format!("{} {problem}{way_out}.", describe(item)),
-                span: item.span,
+            // `export const api = { list: () => query() }`: the object is what
+            // goes to the browser, and `query` only came along.
+            let brought_by = items.iter().enumerate().find(|(n, user)| {
+                !item.exported
+                    && user.exported
+                    && !(user.server || user.callable || user.ui || user.client)
+                    && !is_reexport(&module.body[*n])
+                    && item.names.iter().any(|name| user.refs.contains(name))
+            });
+            errors.push(match brought_by {
+                Some((_, user)) => BoundaryError {
+                    message: format!(
+                        "{} goes to the browser and uses {}, which is server code. Only exported functions can stay on the server: export each function in {} by itself, as `export async function`.",
+                        describe(user), describe(item), describe(user)
+                    ),
+                    span: user.span,
+                },
+                None => BoundaryError {
+                    message: format!("{} {problem}{way_out}.", describe(item)),
+                    span: item.span,
+                },
             });
         }
 
@@ -786,6 +889,36 @@ impl Classifier {
 
         errors.sort_by_key(|e| e.span.lo);
         Self { declarations, errors, items }
+    }
+
+    /// Exported async functions that go to the browser as they are. Someone may
+    /// have taken them for server functions.
+    pub(crate) fn browser_functions(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .items
+            .iter()
+            .filter(|i| {
+                i.exported && i.callable && i.returns == Returns::Promise
+                    && !(i.server || i.client || i.ui || i.component)
+            })
+            .map(|i| i.names[0].clone())
+            // The other signatures of an overloaded server function.
+            .filter(|name| !self.items.iter().any(|i| i.server && i.names.contains(name)))
+            .collect();
+        names.dedup();
+        names
+    }
+
+    /// Exported names that lead to a server function, for the files that import
+    /// this one.
+    pub(crate) fn server_calls(&self, module: &Module, known: &ServerImports) -> Vec<String> {
+        let mut all = ServerImports {
+            known: known.known.clone(),
+            browser: known.browser.clone(),
+            calls: HashMap::new(),
+        };
+        all.known.extend(known.calls.clone());
+        self.server_exports(module, &all)
     }
 
     /// Exported names that are server code. `*` when a package's `export *`
@@ -857,6 +990,48 @@ impl Classifier {
             .map(|d| d.name.as_str())
             .collect()
     }
+}
+
+/// Functions that run in the browser and let one server call decide about the next.
+fn skippable_checks(
+    module: &Module,
+    items: &[ItemInfo],
+    top: SyntaxContext,
+    mut server: HashSet<String>,
+) -> Vec<BoundaryError> {
+    for item in items.iter().filter(|i| i.server && i.callable && !i.component) {
+        server.extend(item.names.iter().cloned());
+    }
+    let none = HashSet::new();
+    let calls = Calls { top, server: &server, guards: &none };
+    let in_browser = |i: &ItemInfo| i.callable && !i.server;
+    let guards: HashSet<String> = module
+        .body
+        .iter()
+        .zip(items)
+        .filter(|(item, info)| in_browser(info) && is_guard(item, &calls))
+        .flat_map(|(_, info)| info.names.iter().cloned())
+        .collect();
+    let calls = Calls { top, server: &server, guards: &guards };
+    module
+        .body
+        .iter()
+        .zip(items)
+        // UI code asks and decides all the time, and looks like browser code.
+        .filter(|(_, i)| in_browser(i) && i.exported && !(i.client || i.ui || i.component))
+        .filter(|(_, i)| i.returns == Returns::Promise)
+        .filter_map(|(item, info)| {
+            let next = guarded_call(item, &calls)?;
+            Some(BoundaryError {
+                message: format!(
+                    "{} runs in the browser, because all it does is call server functions. If it checks something before it calls `{next}`, a visitor can skip that and call `{next}` directly. Put the check in `{next}`, or in `before` in blazefw.server.ts. If it isn't a check, move {} to a file without .blazefw in its name.",
+                    describe(info),
+                    describe(info),
+                ),
+                span: info.span,
+            })
+        })
+        .collect()
 }
 
 /// `export { a }` / `export default a`: forwards a name, uses nothing itself.

@@ -1,3 +1,4 @@
+mod browser_checks;
 pub mod classifier;
 mod param_types;
 pub mod transformer;
