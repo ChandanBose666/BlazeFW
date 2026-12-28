@@ -207,6 +207,9 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
         ...(isServerBuild ? serverBuildConfig(user) : {}),
         // Vite bundles web workers apart, without the app's plugins.
         worker: { plugins: () => [workerPlugin] },
+        // Vite's dev server copies packages to a cache folder without the .wasm
+        // file that lies next to them, and then answers its address with a page.
+        optimizeDeps: { exclude: ["@blazefw/core", "@blazefw/crdt"] },
       };
     },
 

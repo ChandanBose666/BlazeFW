@@ -70,6 +70,32 @@ before(async () => {
   await (await fetch(`${base}/Api.blazefw.tsx`)).text();
 });
 
+test("vite dev serves the sync engine's WASM file", async () => {
+  // Laid out like the npm packages: core loads crdt, crdt loads the file next to it.
+  const config = app({
+    "node_modules/@blazefw/core/package.json": '{"name":"@blazefw/core","version":"1.0.0","type":"module","main":"i.js"}',
+    "node_modules/@blazefw/core/i.js": 'export const load = async () => (await import("@blazefw/crdt")).default();',
+    "node_modules/@blazefw/crdt/package.json": '{"name":"@blazefw/crdt","version":"1.0.0","type":"module","main":"i.js"}',
+    "node_modules/@blazefw/crdt/i.js": 'export default () => fetch(new URL("engine.wasm", import.meta.url));',
+    "node_modules/@blazefw/crdt/engine.wasm": "\0asm",
+    "main.tsx": 'import { load } from "@blazefw/core";\nload();',
+    "index.html": '<script type="module" src="/main.tsx"></script>',
+  });
+  const dev = await createServer({ ...config, css: { postcss: {} }, server: { port: 0, host: "127.0.0.1", ws: false } });
+  try {
+    await dev.listen();
+    const base = `http://127.0.0.1:${dev.httpServer.address().port}`;
+    // Follow the imports the way a browser does.
+    const next = async (url, pattern) => new URL(pattern.exec(await (await fetch(new URL(url, base))).text())[1], new URL(url, base)).href;
+    const core = await next("/main.tsx", /from "([^"]+)"/);
+    const crdt = await next(core, /import\("([^"]+)"\)/);
+    const wasm = await fetch(new URL("engine.wasm", crdt));
+    assert.equal(wasm.headers.get("content-type"), "application/wasm");
+  } finally {
+    await dev.close();
+  }
+});
+
 test("server code and what it uses stay out of the browser bundle", async () => {
   const js = await bundle({
     "main.tsx": MAIN,

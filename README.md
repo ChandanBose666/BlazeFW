@@ -911,7 +911,7 @@ pnpm dev
 
 ```bash
 cd packages/compiler  && cargo test   # Rust slicer + a11y scanner  (89 tests)
-cd packages/vite-plugin && pnpm test  # Vite plugin                 (37 tests)
+cd packages/vite-plugin && pnpm test  # Vite plugin                 (38 tests)
 cd packages/server    && pnpm test    # HTTP server                 (24 tests)
 cd packages/crdt      && cargo test   # CRDT WASM bridge            (12 tests)
 cd packages/web       && pnpm test    # Web renderer                (33 tests)
