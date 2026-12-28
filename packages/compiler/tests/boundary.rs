@@ -584,7 +584,7 @@ interface Child extends Order { a: string }
 export async function f(o: Order, when: Date, t: Tree, c: Child, x, y: any, z: { order: Order; id: string }, n: Partial<Tree>)"#,
     );
     let unchecked: Vec<_> = p.iter().map(|p| p.unchecked.join(",")).collect();
-    assert_eq!(unchecked, ["Order", "Date", "Tree", "Child", "no type", "any", "Order", "Partial"]);
+    assert_eq!(unchecked, ["Order", "Date", "Tree", "Order", "no type", "any", "Order", "Tree"]);
     assert_eq!(p[6].check, serde_json::json!({ "object": { "order": "any", "id": "string" } }));
 }
 
@@ -617,4 +617,39 @@ export function shared(n: number) { return n * 2; }
     let names: Vec<_> = r.rpc.iter().map(|f| f.name.as_str()).collect();
     assert_eq!(names, ["a", "b", "c"]);
     assert!(r.client_js.contains("n * 2"));
+}
+
+#[test]
+fn types_made_from_other_types_are_checked() {
+    let p = params(
+        r#"
+interface User { id: number; name: string; role: 'user' | 'admin'; bio?: string }
+interface Staff extends User, Dated { desk: string }
+type Dated = { since: number };
+enum Size { S, M = 5, L }
+enum Mode { On = 'on', Off = 'off' }
+type Keys = 'id' | 'role';
+export async function f(a: Partial<Omit<User, Keys>>, b: Pick<User, 'id'> & { note: string }, c: Staff,
+    d: Required<Pick<User, 'bio'>>, e: Size, g: Mode, h: Readonly<Partial<Dated>>, i: Keys & string, j: Pick<Imported, 'a'>, k: Omit<User, K>)"#,
+    );
+    use serde_json::json;
+    let opt = |c: &str| json!({ "union": [c, "undefined"] });
+    let role = json!({ "union": [{ "literal": "user" }, { "literal": "admin" }] });
+    let lit = |v: serde_json::Value| json!({ "literal": v });
+    let checks: Vec<_> = p.iter().map(|p| p.check.clone()).collect();
+    assert_eq!(checks, [
+        json!({ "object": { "name": opt("string"), "bio": opt("string") } }),
+        json!({ "object": { "id": "number", "note": "string" } }),
+        json!({ "object": { "id": "number", "name": "string", "role": role, "bio": opt("string"), "since": "number", "desk": "string" } }),
+        json!({ "object": { "bio": "string" } }),
+        json!({ "union": [lit(json!(0)), lit(json!(5)), lit(json!(6))] }),
+        json!({ "union": [lit(json!("on")), lit(json!("off"))] }),
+        json!({ "object": { "since": opt("number") } }),
+        json!("any"),
+        json!("any"),
+        json!("any"),
+    ]);
+    let unchecked: Vec<_> = p.iter().map(|p| p.unchecked.join(",")).collect();
+    assert_eq!(unchecked[7..], ["a type made with &", "Imported", "K,Omit"]);
+    assert!(unchecked[..7].iter().all(String::is_empty), "{unchecked:?}");
 }
