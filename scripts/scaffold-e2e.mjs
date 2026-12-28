@@ -9,8 +9,10 @@
  * 3. Packs every `@blazefw/*` workspace package, installs the scaffolded project
  *    against those tarballs (so `workspace:*` is resolved exactly as a published
  *    consumer sees it), and runs `pnpm build` (`tsc && vite build`) — asserting
- *    `dist/index.html` is produced. This is the gate that catches "generated
- *    project doesn't type-check / doesn't build" before it ships.
+ *    `dist/index.html` is produced, then starts the built server, calls the
+ *    starter's server function and checks that the browser files don't hold it.
+ *    This is the gate that catches "generated project doesn't type-check /
+ *    doesn't build" before it ships.
  *
  * Exits non-zero on any failure.
  *
@@ -23,7 +25,7 @@
  * Run locally from the repo root:  node scripts/scaffold-e2e.mjs
  * (Phase 3 is skipped automatically if `wasm-pack` / `pnpm` isn't on PATH.)
  */
-import { execSync } from 'node:child_process';
+import { execSync, spawn } from 'node:child_process';
 import { mkdtempSync, rmSync, readdirSync, readFileSync, writeFileSync, existsSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative, dirname } from 'node:path';
@@ -40,6 +42,34 @@ function onPath(cmd) {
 }
 function run(cmd, cwd) {
   return execSync(cmd, { cwd, stdio: 'pipe', encoding: 'utf8' });
+}
+
+/** The built server answers the starter's server function, and only the server half has its code. */
+async function checkSplit(dir) {
+  const assets = join(dir, 'dist', 'assets');
+  const js = readdirSync(assets).filter((f) => f.endsWith('.js')).map((f) => readFileSync(join(assets, f), 'utf8')).join('\n');
+  if (!js.includes('/api/__blazefw/serverUptime')) return fail('the browser files have no call to serverUptime');
+  if (js.includes('process.uptime')) return fail('serverUptime reached the browser files');
+  const port = 3917;
+  const server = spawn('pnpm', ['run', 'start'], { cwd: dir, env: { ...process.env, PORT: String(port) }, detached: true, stdio: 'ignore' });
+  try {
+    for (let i = 0; i < 50; i++) {
+      await new Promise((r) => setTimeout(r, 200));
+      const res = await fetch(`http://localhost:${port}/api/__blazefw/serverUptime`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+      }).catch(() => null);
+      if (!res) continue;
+      const answer = await res.json();
+      const page = await fetch(`http://localhost:${port}/`).then((r) => r.text());
+      if (typeof answer !== 'number') return fail(`serverUptime answered ${JSON.stringify(answer)}`);
+      if (!page.includes('id="root"')) return fail('`pnpm start` does not serve the page');
+      return ok('`pnpm start` serves the page and answers serverUptime()');
+    }
+    fail('`pnpm start` did not answer');
+  } finally {
+    // pnpm starts node as its child: stop the group.
+    try { process.kill(-server.pid, 'SIGTERM'); } catch { server.kill(); }
+  }
 }
 
 // --- locate built artifacts -------------------------------------------------
@@ -143,6 +173,7 @@ try {
       const dist = join(dest, 'dist', 'index.html');
       if (existsSync(dist) && statSync(dist).size > 0) {
         const assets = existsSync(join(dest, 'dist', 'assets')) ? readdirSync(join(dest, 'dist', 'assets')).join(', ') : '';
+        await checkSplit(dest);
         ok(`scaffolded project builds  → dist/index.html (${statSync(dist).size}b)${assets ? ' + assets/{' + assets + '}' : ''}`);
       } else {
         fail(`pnpm build produced no dist/index.html\n${out.split('\n').slice(-12).join('\n')}`);
