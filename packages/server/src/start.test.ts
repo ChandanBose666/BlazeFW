@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,8 +17,14 @@ start({ demo: false });
 
 let child: ChildProcess | undefined;
 let dir: string;
-afterEach(() => {
-  child?.kill();
+afterEach(async () => {
+  // Windows doesn't delete the folder that a running process works in.
+  if (child && child.exitCode === null && child.signalCode === null) {
+    const gone = once(child, "exit");
+    child.kill();
+    await gone;
+  }
+  child = undefined;
   rmSync(dir, { recursive: true, force: true });
 });
 

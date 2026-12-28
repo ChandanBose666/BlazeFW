@@ -2,6 +2,7 @@
 // Needs the native compiler or its WASM build (`pnpm build` makes the former).
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { request } from "node:http";
@@ -652,7 +653,11 @@ test("the built server applies the same rules", async () => {
     });
     await checkGuarded(`http://127.0.0.1:${port}`);
   } finally {
-    child.kill();
+    if (child.exitCode === null && child.signalCode === null) {
+      const gone = once(child, "exit");
+      child.kill();
+      await gone;
+    }
   }
 });
 
