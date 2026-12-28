@@ -1,6 +1,8 @@
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import type { RequestIdEnv } from "../middleware/request-id.js";
+import { isRefused, type BlazeServer } from "../access.js";
+import { byName, prepareArgs } from "../rpc/args.js";
 import { getServerFn } from "../rpc/registry.js";
 
 /**
@@ -9,51 +11,81 @@ import { getServerFn } from "../rpc/registry.js";
  * responding with the function's raw JSON return value (no envelope).
  * Contract recorded in ../../README.md (Phase 0.2 survey).
  */
-export const rpc = new Hono<RequestIdEnv>();
 
 /** Largest request body in bytes. The arguments of a function call, not a file. */
 export const MAX_BODY_BYTES = 1024 * 1024;
 
-rpc.use(
-  bodyLimit({
-    maxSize: MAX_BODY_BYTES,
-    onError: (c) =>
-      c.json({ error: { message: "Request body too large", requestId: c.get("requestId") } }, 413),
-  }),
-);
+export function rpc(server?: BlazeServer): Hono<RequestIdEnv> {
+  const rpc = new Hono<RequestIdEnv>();
 
-rpc.post("/:fnName", async (c) => {
-  const fnName = c.req.param("fnName");
-  const requestId = c.get("requestId");
+  rpc.use(
+    bodyLimit({
+      maxSize: MAX_BODY_BYTES,
+      onError: (c) =>
+        c.json(
+          { error: { message: "Request body too large", requestId: c.get("requestId") } },
+          413,
+        ),
+    }),
+  );
 
-  // Another site's page can send a form or text/plain here with the visitor's
-  // cookies. For JSON the browser asks this server first, and it says no.
-  if (!/^application\/json\s*(;|$)/i.test(c.req.header("content-type") ?? "")) {
-    return c.json({ error: { message: "Send application/json", fn: fnName, requestId } }, 415);
-  }
+  rpc.post("/:fnName", async (c) => {
+    const fnName = c.req.param("fnName");
+    const requestId = c.get("requestId");
 
-  const fn = getServerFn(fnName);
-  if (!fn) {
-    return c.json(
-      { error: { message: "Unknown server function", fn: fnName, requestId } },
-      404,
-    );
-  }
+    // Another site's page can send a form or text/plain here with the visitor's
+    // cookies. For JSON the browser asks this server first, and it says no.
+    if (!/^application\/json\s*(;|$)/i.test(c.req.header("content-type") ?? "")) {
+      return c.json({ error: { message: "Send application/json", fn: fnName, requestId } }, 415);
+    }
 
-  let args: unknown;
-  try {
-    args = await c.req.json();
-  } catch {
-    return c.json({ error: { message: "Malformed JSON body", requestId } }, 400);
-  }
-  if (typeof args !== "object" || args === null || Array.isArray(args)) {
-    return c.json(
-      { error: { message: "Request body must be a JSON object of named args", requestId } },
-      400,
-    );
-  }
+    const entry = getServerFn(fnName);
+    if (!entry) {
+      return c.json({ error: { message: "Unknown server function", fn: fnName, requestId } }, 404);
+    }
 
-  // A throwing function is handled by the app-level error handler (structured 500).
-  const result = await fn(args as Record<string, unknown>);
-  return c.json(result ?? null);
-});
+    let args: unknown;
+    try {
+      args = await c.req.json();
+    } catch {
+      return c.json({ error: { message: "Malformed JSON body", requestId } }, 400);
+    }
+    if (typeof args !== "object" || args === null || Array.isArray(args)) {
+      return c.json(
+        { error: { message: "Request body must be a JSON object of named args", requestId } },
+        400,
+      );
+    }
+
+    const named = args as Record<string, unknown>;
+    const prepared = entry.params ? prepareArgs(entry.params, named) : { values: [named] };
+    if ("error" in prepared) {
+      return c.json({ error: { message: prepared.error, fn: fnName, requestId } }, 400);
+    }
+
+    // A throwing function is handled by the app-level error handler (structured 500).
+    const run = async () => entry.fn(...prepared.values);
+    const headers = new Headers();
+    try {
+      const result = server
+        ? await server.handle(
+            {
+              fn: fnName,
+              args: byName(entry.params, prepared.values, named),
+              request: c.req.raw,
+              headers,
+            },
+            run,
+          )
+        : await run();
+      headers.forEach((value, name) => c.header(name, value, { append: true }));
+      return c.json(result ?? null);
+    } catch (cause) {
+      if (!isRefused(cause)) throw cause;
+      headers.forEach((value, name) => c.header(name, value, { append: true }));
+      return c.json({ error: { message: cause.message, fn: fnName, requestId } }, cause.status);
+    }
+  });
+
+  return rpc;
+}

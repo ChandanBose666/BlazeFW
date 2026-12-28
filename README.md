@@ -103,8 +103,40 @@ export async function getUser(id) {
 > running the server half. For production, `vite build --ssr` after `vite build`
 > writes `dist-server/server.js`, which answers the calls and serves the site
 > with `@blazefw/server` (see `packages/server/README.md`, "Running a built
-> app"). It does not check who is calling: every exported server function is
-> public.
+> app"). Without a `blazefw.server.ts`, anyone may call every one of them.
+
+### Who may call a server function
+
+A server function has a public address, whatever the page shows. One file decides
+who may use it:
+
+```ts
+// src/blazefw.server.ts
+import { defineServer, Refused } from '@blazefw/server';
+
+export default defineServer({
+  async before({ request, fn }) {
+    const user = await userFromCookie(request.headers.get('cookie'));
+    if (!user && fn !== 'login') throw new Refused(401, 'Sign in first');
+    return { user };
+  },
+});
+```
+
+```tsx
+// any .blazefw.tsx file
+import server from './blazefw.server';
+
+export async function myOrders(limit: number) {
+  const { user } = server.context();          // what `before` returned
+  return db.orders.findMany({ where: { userId: user.id }, take: limit });
+}
+```
+
+`limit` is checked too. The compiler turns the parameter types into checks that
+run on the server: a call with the wrong type gets a 400, and properties the type
+doesn't have are dropped. Types imported from other files can't be read; the
+server build lists the arguments it doesn't check.
 
 ### Classification System
 
@@ -910,9 +942,9 @@ pnpm dev
 **Run tests for individual packages:**
 
 ```bash
-cd packages/compiler  && cargo test   # Rust slicer + a11y scanner  (89 tests)
-cd packages/vite-plugin && pnpm test  # Vite plugin                 (39 tests)
-cd packages/server    && pnpm test    # HTTP server                 (24 tests)
+cd packages/compiler  && cargo test   # Rust slicer + a11y scanner  (91 tests)
+cd packages/vite-plugin && pnpm test  # Vite plugin                 (41 tests)
+cd packages/server    && pnpm test    # HTTP server                 (37 tests)
 cd packages/crdt      && cargo test   # CRDT WASM bridge            (12 tests)
 cd packages/web       && pnpm test    # Web renderer                (33 tests)
 cd packages/email     && pnpm test    # Email renderer              (52 tests)

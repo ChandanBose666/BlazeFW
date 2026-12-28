@@ -538,3 +538,52 @@ fn re_exports_of_server_code_are_dropped_or_refused() {
     let e = Transformer::transform_with("export * from './db';", &hints).unwrap_err().to_string();
     assert!(e.contains("line 1") && e.contains("one by one"), "{e}");
 }
+
+// --- argument checks ------------------------------------------------------
+
+fn params(signature: &str) -> Vec<compiler::slicer::RpcParam> {
+    slice(&format!("{signature} {{ return process.env.X; }}")).rpc[0].params.clone()
+}
+
+#[test]
+fn parameter_types_become_checks() {
+    let p = params(
+        r#"
+type Item = { sku: string; qty?: number; kind: 'a' | 'b' };
+interface Page { size: number }
+export async function f(id: string, items: Item[], limit = 5, page: Page, tag: string | null = null,
+    flags: Record<string, boolean>, at?: number, ...ids: readonly number[])"#,
+    );
+    let checks: Vec<_> = p.iter().map(|p| p.check.clone()).collect();
+    let opt = |c: serde_json::Value| serde_json::json!({ "union": [c, "undefined"] });
+    use serde_json::json;
+    assert_eq!(checks, [
+        json!("string"),
+        json!({ "array": { "object": {
+            "sku": "string",
+            "qty": opt(json!("number")),
+            "kind": { "union": [{ "literal": "a" }, { "literal": "b" }] },
+        } } }),
+        opt(json!("number")),
+        json!({ "object": { "size": "number" } }),
+        opt(json!({ "union": ["string", "null"] })),
+        json!({ "record": "boolean" }),
+        opt(json!("number")),
+        json!({ "array": "number" }),
+    ]);
+    assert!(p.iter().all(|p| p.unchecked.is_empty()));
+}
+
+#[test]
+fn types_the_compiler_cannot_read_are_named() {
+    let p = params(
+        r#"
+import type { Order } from './types';
+interface Tree { value: string; kids: Tree[] }
+interface Child extends Order { a: string }
+export async function f(o: Order, when: Date, t: Tree, c: Child, x, y: any, z: { order: Order; id: string }, n: Partial<Tree>)"#,
+    );
+    let unchecked: Vec<_> = p.iter().map(|p| p.unchecked.join(",")).collect();
+    assert_eq!(unchecked, ["Order", "Date", "Tree", "Child", "no type", "any", "Order", "Partial"]);
+    assert_eq!(p[6].check, serde_json::json!({ "object": { "order": "any", "id": "string" } }));
+}

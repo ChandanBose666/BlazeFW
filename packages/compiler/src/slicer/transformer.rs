@@ -8,6 +8,7 @@ use swc_core::ecma::visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 use super::classifier::{
     export_name, is_reexport, unwrap_expr, Classifier, DeclKind, ItemInfo, ServerImport, ServerImports,
 };
+use super::param_types::{check_of_default, LocalTypes};
 use crate::accessibility_scanner::{AccessibilityScanner, AccessibilityViolation};
 use crate::secret_scanner::{literal_specifier, str_value};
 
@@ -61,6 +62,10 @@ pub struct RpcParam {
     pub name: String,
     /// `...ids`: the value is an array to spread.
     pub rest: bool,
+    /// What the argument has to look like. See `param_types.rs`.
+    pub check: serde_json::Value,
+    /// Parts of the declared type that are not checked, by name.
+    pub unchecked: Vec<String>,
 }
 
 impl SliceResult {
@@ -148,7 +153,7 @@ fn server_functions_export(rpc: &[RpcFunction]) -> String {
 
 /// Wire names for a parameter list. Default values stay on the server: an
 /// omitted argument is left out of the JSON, so the real function fills it in.
-fn rpc_params<'a>(pats: impl Iterator<Item = &'a Pat>) -> Vec<RpcParam> {
+fn rpc_params<'a>(pats: impl Iterator<Item = &'a Pat>, types: &LocalTypes) -> Vec<RpcParam> {
     fn ident_name(pat: &Pat) -> Option<String> {
         match pat {
             Pat::Ident(b) => Some(b.id.sym.to_string()),
@@ -157,10 +162,37 @@ fn rpc_params<'a>(pats: impl Iterator<Item = &'a Pat>) -> Vec<RpcParam> {
             _ => None,
         }
     }
+    fn declared(pat: &Pat) -> (Option<&TsType>, bool) {
+        match pat {
+            Pat::Ident(b) => (b.type_ann.as_ref().map(|t| &*t.type_ann), b.id.optional),
+            Pat::Object(o) => (o.type_ann.as_ref().map(|t| &*t.type_ann), o.optional),
+            Pat::Array(a) => (a.type_ann.as_ref().map(|t| &*t.type_ann), a.optional),
+            Pat::Rest(r) => (r.type_ann.as_ref().map(|t| &*t.type_ann), false),
+            Pat::Assign(a) => (declared(&a.left).0, true),
+            _ => (None, false),
+        }
+    }
     pats.enumerate()
-        .map(|(i, pat)| RpcParam {
-            name: ident_name(pat).unwrap_or_else(|| format!("arg{i}")),
-            rest: matches!(pat, Pat::Rest(_)),
+        .map(|(i, pat)| {
+            let (ty, optional) = declared(pat);
+            let from_default = match pat {
+                Pat::Assign(a) if ty.is_none() => check_of_default(&a.right),
+                _ => None,
+            };
+            let (check, unchecked) = match from_default {
+                Some(check) => (check, vec![]),
+                None => types.check(ty),
+            };
+            RpcParam {
+                name: ident_name(pat).unwrap_or_else(|| format!("arg{i}")),
+                rest: matches!(pat, Pat::Rest(_)),
+                check: if optional {
+                    serde_json::json!({ "union": [check, "undefined"] })
+                } else {
+                    check
+                },
+                unchecked,
+            }
         })
         .collect()
 }
@@ -185,6 +217,7 @@ fn param_pat(p: &RpcParam) -> Pat {
 /// records the endpoint it calls.
 struct Stubber<'a> {
     item: &'a ItemInfo,
+    types: &'a LocalTypes<'a>,
     rpc: Option<RpcFunction>,
 }
 
@@ -199,7 +232,7 @@ impl Stubber<'_> {
 
 impl VisitMut for Stubber<'_> {
     fn visit_mut_function(&mut self, f: &mut Function) {
-        let (params, body) = self.stub(rpc_params(f.params.iter().map(|p| &p.pat)));
+        let (params, body) = self.stub(rpc_params(f.params.iter().map(|p| &p.pat), self.types));
         f.params = params
             .into_iter()
             .map(|pat| Param { span: DUMMY_SP, decorators: vec![], pat })
@@ -212,7 +245,7 @@ impl VisitMut for Stubber<'_> {
     }
 
     fn visit_mut_arrow_expr(&mut self, a: &mut ArrowExpr) {
-        let (params, body) = self.stub(rpc_params(a.params.iter()));
+        let (params, body) = self.stub(rpc_params(a.params.iter(), self.types));
         a.params = params;
         a.is_async = true;
         a.return_type = None;
@@ -345,6 +378,7 @@ fn build_client_module(
         gone.extend(more);
     };
 
+    let types = LocalTypes::new(module);
     let mut removed_names: HashSet<String> = HashSet::new();
     let mut body = vec![];
     let mut rpc = vec![];
@@ -357,7 +391,7 @@ fn build_client_module(
         let called = info.kind == Some(DeclKind::BoundaryCrossing);
         if info.server && info.callable && (called || info.exported) {
             let mut stub = item.clone();
-            let mut stubber = Stubber { item: info, rpc: None };
+            let mut stubber = Stubber { item: info, types: &types, rpc: None };
             stub.visit_mut_with(&mut stubber);
             rpc.extend(stubber.rpc);
             body.push(stub);

@@ -1,7 +1,8 @@
 // Builds small apps with the real compiler and Vite, then reads the output.
 // Needs the native compiler or its WASM build (`pnpm build` makes the former).
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, before, test } from "node:test";
@@ -29,6 +30,8 @@ function app(files, options) {
     root,
     configFile: false,
     logLevel: "silent",
+    // Or Vite looks for a config on disk, possibly after the test has cleaned up.
+    css: { postcss: {} },
     esbuild: { jsx: "transform", jsxFactory: "h", tsconfigRaw: {} },
     plugins: [blazefw({ sync: false, inspector: false, ...options })],
   };
@@ -559,4 +562,112 @@ export function Map() { return <p onClick={() => places()}>{map}{label}</p>; }`,
   await import(pathToFileURL(join(config.root, "dist-server", "server.mjs")).href);
   const [, places] = globalThis.__started.calls.find(([n]) => n === "places");
   assert.equal(await places(), "none");
+});
+
+// --- who may call what ------------------------------------------------------
+
+const GUARDED = {
+  "index.html": `<script type="module" src="/src/main.tsx"></script>`,
+  "package.json": `{"name":"guarded","type":"module"}`,
+  "src/main.tsx": MAIN,
+  "src/blazefw.server.ts": `import { defineServer, Refused } from "@blazefw/server";
+export default defineServer({
+  before({ request, fn, args, headers }) {
+    const user = request.headers.get("cookie")?.split("user=")[1];
+    if (!user) throw new Refused(401, "Sign in first");
+    headers.append("set-cookie", "a=1");
+    headers.append("set-cookie", "b=2");
+    return { user, seen: fn + JSON.stringify(args) };
+  },
+});`,
+  "src/App.blazefw.tsx": `import server from "./blazefw.server";
+type Patch = { name: string };
+export async function mine(id: string, patch: Patch) { const { user, seen } = server.context(); return { user, seen, patch }; }
+declare const h: any;
+export function App() { return <button onClick={() => mine("1", { name: "n" })}>go</button>; }`,
+};
+
+/** The same calls, against vite dev and against the built server. */
+async function checkGuarded(base) {
+  const call = async (body, cookie) => {
+    const res = await fetch(`${base}/api/__blazefw/mine`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...(cookie && { cookie }) },
+      body: JSON.stringify(body),
+    });
+    return [res.status, await res.json(), res.headers.getSetCookie()];
+  };
+  const good = { id: "1", patch: { name: "n", isAdmin: true } };
+  const [refused, body] = await call(good);
+  assert.deepEqual([refused, body.error.message], [401, "Sign in first"]);
+  assert.deepEqual(await call(good, "user=asha"), [
+    200,
+    { user: "asha", seen: `mine{"id":"1","patch":{"name":"n"}}`, patch: { name: "n" } },
+    ["a=1", "b=2"],
+  ]);
+  const [status, wrong] = await call({ id: { $ne: null }, patch: { name: "n" } }, "user=asha");
+  assert.deepEqual([status, wrong.error.message], [400, "id must be a string"]);
+}
+
+const SERVER_PKG = fileURLToPath(new URL("../../server", import.meta.url));
+function guardedApp() {
+  const config = app(GUARDED);
+  mkdirSync(join(config.root, "node_modules/@blazefw"), { recursive: true });
+  symlinkSync(SERVER_PKG, join(config.root, "node_modules/@blazefw/server"), "junction");
+  return config;
+}
+
+test("dev: blazefw.server.ts decides who may call, and arguments are checked", async () => {
+  const dev = await createServer({
+    ...guardedApp(),
+    server: { port: 0, host: "127.0.0.1", ws: false },
+    optimizeDeps: { noDiscovery: true },
+  });
+  await dev.listen();
+  try {
+    const url = `http://127.0.0.1:${dev.httpServer.address().port}`;
+    const js = await (await fetch(`${url}/src/App.blazefw.tsx`)).text();
+    assert.doesNotMatch(js, /blazefw\.server/);
+    await checkGuarded(url);
+  } finally {
+    await dev.close();
+  }
+});
+
+test("the built server applies the same rules", async () => {
+  const config = guardedApp();
+  await build(config);
+  const warnings = [];
+  await build({ ...config, plugins: [blazefw({ sync: false })], build: { ssr: true, rollupOptions: { onwarn: (w) => warnings.push(w.message) } } });
+  assert.deepEqual(warnings, []);
+  const child = spawn(process.execPath, [join(config.root, "dist-server/server.js")], { env: { ...process.env, PORT: "0" } });
+  try {
+    const port = await new Promise((resolve, reject) => {
+      let out = "";
+      const read = (d) => { out += d; const m = /port"?:\s*(\d+)|:(\d{4,5})/.exec(out); if (m) resolve(m[1] ?? m[2]); };
+      child.stdout.on("data", read);
+      child.stderr.on("data", read);
+      child.on("exit", () => reject(new Error(out)));
+    });
+    await checkGuarded(`http://127.0.0.1:${port}`);
+  } finally {
+    child.kill();
+  }
+});
+
+test("the server build names what is open to anyone and what it can't check", async () => {
+  const config = app({ ...FAKE_SERVER, ...SERVED, "App.blazefw.tsx": `import type { Order } from "./types";
+export async function getUser(id: string, order: Order) { return process.env.X + id; }
+${COMPONENT}` });
+  await build(config);
+  const warnings = [];
+  await build({ ...config, plugins: [blazefw({ sync: false })], build: { ssr: true, rollupOptions: { onwarn: (w) => warnings.push(w.message) } } });
+  assert.match(warnings.join("\n"), /anyone who can reach this server can call: getUser/);
+  assert.match(warnings.join("\n"), /getUser\(order\): Order/);
+});
+
+test("two server files stop the server build", async () => {
+  const config = app({ ...FAKE_SERVER, ...SERVED, "blazefw.server.ts": "", "src/blazefw.server.ts": "" });
+  await build(config);
+  await assert.rejects(build({ ...config, build: { ssr: true } }), /Keep one of them/);
 });

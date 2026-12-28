@@ -9,6 +9,13 @@ export {
   type ServerFn,
   type ServerFnParam,
 } from "./rpc/registry.js";
+export {
+  defineServer,
+  Refused,
+  type BlazeServer,
+  type Call,
+  type ServerOptions,
+} from "./access.js";
 
 /** Start the HTTP server. Reads PORT from env (default 3000). */
 export function start(options?: AppOptions): void {

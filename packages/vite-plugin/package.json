@@ -13,7 +13,8 @@
     "test": "tsc && node --test test/plugin.test.mjs"
   },
   "dependencies": {
-    "@blazefw/compiler": "workspace:*"
+    "@blazefw/compiler": "workspace:*",
+    "@blazefw/server": "workspace:*"
   },
   "devDependencies": {
     "vite": "^5.0.0",
