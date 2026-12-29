@@ -32,8 +32,8 @@ export function packageJson(opts: BaseTemplateOptions): string {
         'react-dom': '^18.3.1',
       },
       devDependencies: {
-        '@blazefw/compiler': '^0.3.0',
-        '@blazefw/vite-plugin': '^0.3.1',
+        '@blazefw/compiler': '^0.4.0',
+        '@blazefw/vite-plugin': '^0.4.0',
         '@types/node': '^22.0.0',
         '@types/react': '^18',
         '@types/react-dom': '^18',
