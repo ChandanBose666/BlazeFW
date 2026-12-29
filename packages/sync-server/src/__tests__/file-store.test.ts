@@ -22,6 +22,12 @@ const start = (path: string | URL = file, limits = {}) => {
   open.push(store);
   return store;
 };
+/** Until it holds, however busy the machine is. */
+async function until(done: () => boolean): Promise<void> {
+  for (let i = 0; i < 1000 && !done(); i++) await wait(10);
+  expect(done()).toBe(true);
+}
+const allSaved = (store: FileStore) => until(() => (store as unknown as { unsaved: Map<string, unknown> }).unsaved.size === 0);
 /** The database inside, for faults that are hard to cause from outside. */
 const inside = (store: FileStore) => (store as unknown as { db: DatabaseSync }).db;
 
@@ -49,7 +55,7 @@ describe("FileStore", () => {
     const store = start();
     store.merge("notes", "1", doc({ title: "Milk" }));
     store.delete("notes", "1");
-    await wait(50);
+    await allSaved(store);
     expect(store.size).toBe(0);
     expect(read(store.getBytes("notes", "1"))).toEqual({ title: "Milk" });
     store.close();
@@ -66,7 +72,7 @@ describe("FileStore", () => {
     store.merge("notes", "1", doc({ b: "2" }));
     store.delete("notes", "1");
     expect([store.isSaved("notes", "1"), store.size, saved]).toEqual([false, 1, []]);
-    await wait(50);
+    await allSaved(store);
     expect([store.isSaved("notes", "1"), store.size, saved]).toEqual([true, 0, ["1"]]);
   });
 
@@ -75,7 +81,7 @@ describe("FileStore", () => {
     store.merge("notes", "1", doc({ a: "1" }));
     store.delete("notes", "1");
     store.getBytes("notes", "1");
-    await wait(50);
+    await allSaved(store);
     expect(store.size).toBe(1);
   });
 
@@ -84,7 +90,7 @@ describe("FileStore", () => {
     store.getBytes("notes", "seen");
     store.merge("notes", "seen", Automerge.save(Automerge.init()));
     const bytes = store.merge("notes", "1", doc({ a: "1" }));
-    await wait(50);
+    await allSaved(store);
     store.merge("notes", "1", bytes);
     expect([store.isSaved("notes", "seen"), store.isSaved("notes", "1")]).toEqual([true, true]);
     store.close();
@@ -117,14 +123,14 @@ describe("FileStore", () => {
   it("keeps changes while the file can't be written, and writes them later", async () => {
     const store = start();
     store.merge("notes", "small", doc({ a: "1" }));
-    await wait(50);
+    await allSaved(store);
     const pages = Number(Object.values(inside(store).prepare("PRAGMA page_count").get()!)[0]);
     inside(store).exec(`PRAGMA max_page_count = ${pages}`);
     let noise = "";
     for (let i = 0; i < 4000; i++) noise += Math.random().toString(36);
     store.merge("notes", "big", doc({ noise }));
     store.delete("notes", "big");
-    await wait(300);
+    await until(() => reports.length > 0);
     expect(reports).toHaveLength(1);
     expect(reports[0]).toMatch(/1 document\(s\) can't be written/);
     expect([store.isSaved("notes", "big"), store.size]).toEqual([false, 2]);
@@ -132,7 +138,7 @@ describe("FileStore", () => {
     store.delete("notes", "big");
 
     inside(store).exec("PRAGMA max_page_count = 1000000");
-    await wait(2500);
+    await allSaved(store);
     expect([store.isSaved("notes", "big"), store.size]).toEqual([true, 1]);
     expect(read(store.getBytes("notes", "big"))).toEqual({ noise });
   });
@@ -183,12 +189,12 @@ describe("FileStore", () => {
     expect(() => type(600)).toThrow(/maxDocumentBytes/);
     value = value.slice(0, 1200);
     store.delete("notes", "1");
-    await wait(100);
+    await allSaved(store);
     page = Automerge.load(store.getBytes("notes", "1"));
     expect(String(page.text)).toBe(value);
     type(300);
     store.delete("notes", "1");
-    await wait(200);
+    await allSaved(store);
     expect(String(read(store.getBytes("notes", "1")).text)).toBe(value);
     expect(store.size).toBe(1);
   });
@@ -213,11 +219,11 @@ describe("FileStore", () => {
     const store = start();
     store.merge("notes", "1", doc({ a: "1" }));
     store.merge("notes", "2", doc({ a: "2" }));
-    await wait(50);
+    await allSaved(store);
     store.merge("notes", "1", doc({ b: "waiting to be written" }));
     store.erase("notes", "1");
     expect(store.has("notes", "1")).toBe(false);
-    await wait(200);
+    await allSaved(store);
     store.close();
     const again = start();
     expect([again.has("notes", "1"), again.has("notes", "2")]).toEqual([false, true]);

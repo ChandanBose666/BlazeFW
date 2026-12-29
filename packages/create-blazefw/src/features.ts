@@ -30,16 +30,11 @@ function syncTemplate(): FeatureTemplate {
       dependencies: {
         '@blazefw/core': '^0.2.2',
         '@blazefw/crdt': '^0.1.0',
-        '@blazefw/sync-server': '^0.2.1',
+        '@blazefw/sync-server': '^0.3.0',
       },
     },
-    note: 'Start the sync server in a separate terminal (Node 22.13 or newer):\n  node src/sync-server.js',
+    note: 'Start the sync server in a separate terminal. It keeps documents in sync-data/ (Node 22.13 or newer):\n  node src/sync-server.js',
     files: [
-      {
-        // The folder has to be there, and what people write doesn't belong in git.
-        path: 'data/.gitignore',
-        content: '*\n!.gitignore\n',
-      },
       {
         // Plain JS, so `node src/sync-server.js` runs on every supported Node.
         path: 'src/sync-server.js',
@@ -49,9 +44,9 @@ const server = createSyncServer({
   port: 4000,
   // Only this computer can connect. Set HOST=0.0.0.0 on a real server.
   host: process.env.HOST ?? 'localhost',
-  // Documents stay in this file when everyone has left. On a real server, set
-  // SYNC_FILE to a place on a disk that outlives a deploy.
-  file: process.env.SYNC_FILE ?? new URL('../data/sync.db', import.meta.url),
+  // Documents stay in sync-data/sync.db when everyone has left. On a real server,
+  // set SYNC_FILE to a path on a disk that outlives a deploy.
+  file: process.env.SYNC_FILE,
 
   // Runs before anyone gets a document. This app has no login, so everyone may
   // change its one document, and there are no others. With a login, find the user

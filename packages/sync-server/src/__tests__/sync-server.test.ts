@@ -8,7 +8,6 @@
 
 import { describe, it, expect, beforeEach, afterEach } from "@jest/globals";
 import * as Automerge from "@automerge/automerge";
-import { DocumentStore } from "../document-store.js";
 import { BlazeSyncServer, REJECTION_FRAME } from "../sync-server.js";
 
 // Node.js 22+ ships a native WHATWG-compatible WebSocket global.
@@ -77,7 +76,7 @@ describe("BlazeSyncServer", () => {
   beforeEach(async () => {
     port = randomPort();
     baseUrl = `ws://127.0.0.1:${port}`;
-    server = new BlazeSyncServer({ port, public: true, store: new DocumentStore(), onError: () => {} });
+    server = new BlazeSyncServer({ port, public: true, file: false, onError: () => {} });
     await server.ready;
   });
 

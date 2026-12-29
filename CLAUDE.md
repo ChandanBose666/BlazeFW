@@ -260,7 +260,8 @@ All four tasks of Phase 6 (Accessibility Layer) are done:
 - `file`: `FileStore` (file-store.ts) extends `DocumentStore`. One SQLite file through `node:sqlite`, because it brings atomic writes, recovery and a lock that the system frees after a crash. `locking_mode = EXCLUSIVE` keeps a second server out, `synchronous = FULL` makes a confirmed write survive a power cut
 - Open documents are merged in memory. Changed ones are written together, at most every 100 ms (up to 1 s when writing is slow). A failed write stays queued and is tried again
 - `compact.ts`: when everyone has left, a long document loses its history. Each value keeps the counter of the change that wrote it, so a page that was offline still merges right
-- Opt-in, with a warning at the start: a file on a container's own disk would look like storage and isn't
+- On by default, `sync-data/sync.db` in the working directory. The folder is made with a `.gitignore`, and the Vite plugin adds `sync.db*` to `server.fs.deny`. `file: false` turns it off
+- No file yet and no way to make one: memory with a loud warning. A file with documents that can't be opened, or a `file` the app set: the server doesn't start
 - Confirmations: a client that adds `?saved` to the address gets the text frame `{"saved":n}`, n = messages of this connection. Older clients never see one
 - `DocumentStore`: in-memory Map keyed by `JSON.stringify([collection, id])` → Automerge document; `getBytes()`, `merge()`, `delete()`, `has()`, `size`
 - `BlazeSyncServer`: wraps WebSocketServer; exposes `ready: Promise<void>` (await before connecting clients); `peerCount`, `documentCount`, `deleteDocument()`, `close()`

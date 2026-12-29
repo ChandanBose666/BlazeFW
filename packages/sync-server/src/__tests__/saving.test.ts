@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from "@jest/globals";
 import * as Automerge from "@automerge/automerge";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { DatabaseSync } from "node:sqlite";
@@ -32,8 +32,12 @@ async function start(options: object = {}): Promise<BlazeSyncServer> {
 }
 
 async function until(done: () => boolean): Promise<void> {
-  for (let i = 0; i < 300 && !done(); i++) await new Promise((r) => setTimeout(r, 10));
+  for (let i = 0; i < 1000 && !done(); i++) await new Promise((r) => setTimeout(r, 10));
   expect(done()).toBe(true);
+}
+/** Every write so far has arrived and is in the file. */
+async function allSaved(writes: number, page: Page): Promise<void> {
+  await until(() => page.saved === writes);
 }
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -65,7 +69,7 @@ class Page {
 }
 
 beforeEach(() => {
-  folder = mkdtempSync(join(tmpdir(), "blazefw-saving-"));
+  folder = realpathSync(mkdtempSync(join(tmpdir(), "blazefw-saving-")));
   file = join(folder, "sync.db");
 });
 afterEach(async () => {
@@ -83,10 +87,10 @@ describe("a server with a file", () => {
     await until(() => server!.documentCount === 1);
     first.ws.close();
     await until(() => server!.documentCount === 0);
-    const second = await new Page("notes/1").joined();
+    const second = await new Page("notes/1?saved").joined();
     expect(second.doc.text).toBe("still here");
     second.write("and changed");
-    await wait(50);
+    await allSaved(1, second);
     await server!.close();
     await start();
     expect((await new Page("notes/1").joined()).doc.text).toBe("and changed");
@@ -95,9 +99,9 @@ describe("a server with a file", () => {
   it("writes what came in just before it was closed", async () => {
     await start();
     const page = await new Page("notes/1").joined();
+    const other = await new Page("notes/1").joined();
     for (let i = 0; i < 20; i++) page.write(`version ${i}`);
-    await until(() => server!.documentCount === 1);
-    await wait(30);
+    await until(() => other.doc.text === "version 19");
     await server!.close();
     await start();
     expect((await new Page("notes/1").joined()).doc.text).toBe("version 19");
@@ -125,9 +129,11 @@ describe("a server with a file", () => {
     let access = "read";
     await start({ public: undefined, before: () => access });
     const reader = await new Page("notes/1?saved").joined();
+    await until(() => reader.saved === 0);
     reader.ws.send(Automerge.save(Automerge.from({ text: "no" })));
     await until(() => reader.saved === 1);
-    expect(reader.order).toEqual(["document", '{"saved":0}', "rejected", "document", '{"saved":1}']);
+    // The document follows a rejection too, when the last one is out of the way.
+    expect(reader.order.filter((what) => what !== "document")).toEqual(['{"saved":0}', "rejected", '{"saved":1}']);
     access = "write";
     await server!.recheck();
     reader.ws.send(new Uint8Array([1, 2, 3]));
@@ -137,8 +143,9 @@ describe("a server with a file", () => {
 
   it("doesn't look into the file for someone who is refused", async () => {
     await start();
-    (await new Page("notes/1").joined()).write("private");
-    await wait(50);
+    const owner = await new Page("notes/1?saved").joined();
+    owner.write("private");
+    await allSaved(1, owner);
     await server!.close();
     await start({ public: undefined, before: () => { throw new Refused(403); } });
     const opened = jest.spyOn(DocumentStore.prototype, "getBytes");
@@ -150,8 +157,11 @@ describe("a server with a file", () => {
 
   it("turns people away from a damaged document, and goes on with the rest", async () => {
     await start();
-    for (const id of ["bad", "good"]) (await new Page(`notes/${id}`).joined()).write(id);
-    await wait(150);
+    for (const id of ["bad", "good"]) {
+      const page = await new Page(`notes/${id}?saved`).joined();
+      page.write(id);
+      await allSaved(1, page);
+    }
     await server!.close();
     const db = new DatabaseSync(file);
     db.exec("UPDATE documents SET data = x'856f4a83' WHERE id = 'bad'");
@@ -167,8 +177,11 @@ describe("a server with a file", () => {
 
   it("asks people to come back when open documents fill the memory", async () => {
     await start();
-    for (const id of ["a", "b"]) (await new Page(`notes/${id}`).joined()).write(id.repeat(60_000));
-    await wait(200);
+    for (const id of ["a", "b"]) {
+      const page = await new Page(`notes/${id}?saved`).joined();
+      page.write(id.repeat(60_000));
+      await allSaved(1, page);
+    }
     await server!.close();
     await start({ maxTotalBytes: 100_000 });
     const a = await new Page("notes/a").joined();
@@ -181,11 +194,12 @@ describe("a server with a file", () => {
 
   it("deletes a document for good, and lets go of the pages that have it open", async () => {
     await start();
-    const page = await new Page("notes/1").joined();
-    const other = await new Page("notes/2").joined();
+    const page = await new Page("notes/1?saved").joined();
+    const other = await new Page("notes/2?saved").joined();
     page.write("secret");
     other.write("kept");
-    await wait(150);
+    await allSaved(1, page);
+    await allSaved(1, other);
     page.write("secret, changed");
     await server!.deleteDocument("notes", "1");
     page.write("sent before it heard");
@@ -198,7 +212,7 @@ describe("a server with a file", () => {
   });
 
   it("lets go of the file when its port is taken", async () => {
-    await start({ file: undefined, store: new DocumentStore() });
+    await start({ file: false });
     const second = new BlazeSyncServer({ port, host: "127.0.0.1", file, public: true });
     await expect(second.ready).rejects.toThrow(/EADDRINUSE/);
     const third = new BlazeSyncServer({ port: port + 1, host: "127.0.0.1", file, public: true });
@@ -219,23 +233,96 @@ describe("a server with a file", () => {
   });
 });
 
-describe("a server without one", () => {
-  it("says at the start that documents won't last, unless a store was chosen", async () => {
-    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
-    await start({ file: undefined });
-    expect(warn.mock.calls).toEqual([[expect.stringMatching(/gone when the last person leaves.*file:.*DocumentStore/s)]]);
+describe("where documents go when the app doesn't say", () => {
+  const home = process.cwd();
+  let log: jest.SpiedFunction<typeof console.log>;
+  let warn: jest.SpiedFunction<typeof console.warn>;
+  const byDefault = () => start({ file: undefined });
+  const place = () => join(process.cwd(), "sync-data", "sync.db");
+  beforeEach(() => {
+    process.chdir(folder);
+    log = jest.spyOn(console, "log").mockImplementation(() => {});
+    warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+  });
+  afterEach(async () => {
+    await server?.close().catch(() => {});
+    process.chdir(home); // Windows doesn't delete the folder one is in
+    jest.restoreAllMocks();
+  });
+  const write = async (text: string) => {
+    const page = await new Page("notes/1?saved").joined();
+    page.write(text);
+    await allSaved(1, page);
+  };
+
+  it("keeps them in sync-data, out of git, and says where", async () => {
+    await byDefault();
+    await write("kept");
     await server!.close();
-    await start({ file: undefined, store: new DocumentStore() });
-    await server!.close();
-    await start();
-    expect(warn).toHaveBeenCalledTimes(1);
-    warn.mockRestore();
+    expect(readdirSync("sync-data").sort()).toEqual([".gitignore", "sync.db"]);
+    expect(readFileSync("sync-data/.gitignore", "utf8")).toBe("*\n");
+    await byDefault();
+    expect((await new Page("notes/1").joined()).doc.text).toBe("kept");
+    expect(log.mock.calls).toEqual(Array(2).fill([expect.stringContaining(`documents are kept in ${place()}. `)]));
+    expect(warn).not.toHaveBeenCalled();
   });
 
-  it("never says that something is saved when it is only in memory", async () => {
-    await start({ file: undefined, store: new DocumentStore() });
+  it("makes nothing when the app has its own place, or wants none", async () => {
+    for (const options of [{ file: false }, { file: undefined, store: new DocumentStore() }, { file: false, store: new DocumentStore() }, { file }]) {
+      await start(options);
+      await server!.close();
+      expect(existsSync("sync-data")).toBe(false);
+    }
+    expect([log.mock.calls, warn.mock.calls]).toEqual([[], []]);
+  });
+
+  it("goes on in memory, and says so, when no file can be made", async () => {
+    writeFileSync("sync-data", "a file where the folder would go");
+    await byDefault();
     const page = await new Page("notes/1?saved").joined();
     page.write("x");
+    await until(() => server!.documentCount === 1);
+    await wait(100);
+    expect(page.saved).toBeUndefined();
+    await server!.close();
+    rmSync("sync-data");
+
+    const old = jest.spyOn(process, "getBuiltinModule").mockReturnValue(undefined as never);
+    await byDefault();
+    old.mockRestore();
+    expect(existsSync("sync-data")).toBe(false);
+    expect(warn.mock.calls).toEqual([
+      [expect.stringMatching(/NO DOCUMENT IS KEPT.*can't create.*file: false/)],
+      [expect.stringMatching(/NO DOCUMENT IS KEPT.*Node 22\.13/)],
+    ]);
+  });
+
+  it("doesn't start without documents that are there", async () => {
+    await byDefault();
+    await write("precious");
+    // A second server on the same folder.
+    expect(() => new BlazeSyncServer({ port: 0, public: true })).toThrow(/Another sync server uses it.*file: false/);
+    await server!.close();
+    const old = jest.spyOn(process, "getBuiltinModule").mockReturnValue(undefined as never);
+    expect(() => new BlazeSyncServer({ port: 0, public: true })).toThrow(/needs Node 22\.13/);
+    old.mockRestore();
+    writeFileSync(place(), "not a database any more, ".repeat(100));
+    expect(() => new BlazeSyncServer({ port: 0, public: true })).toThrow(/isn't a file that a sync server made/);
+    expect(warn).not.toHaveBeenCalled();
+  }, 20_000);
+
+  it("doesn't start when a file that the app named can't be used", () => {
+    expect(() => new BlazeSyncServer({ port: 0, public: true, file: "nowhere/sync.db" })).toThrow(/folder of .* doesn't exist/);
+    expect(warn).not.toHaveBeenCalled();
+  });
+});
+
+describe("a server without a file", () => {
+  it("never says that something is saved when it is only in memory", async () => {
+    await start({ file: false });
+    const page = await new Page("notes/1?saved").joined();
+    page.write("x");
+    await until(() => server!.documentCount === 1);
     await wait(100);
     expect(page.order).toEqual(["document"]);
     await server!.deleteDocument("notes", "1");

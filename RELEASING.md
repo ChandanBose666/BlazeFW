@@ -17,9 +17,10 @@ How to publish the `@blazefw/*` packages (and `create-blazefw`) to npm.
 
 | Package | npm now | this release | why it changed |
 |---|---|---|---|
-| `@blazefw/sync-server` | 0.2.0 | **0.2.1** | keeps documents in a file, deletes them, says when a write is saved |
+| `@blazefw/sync-server` | 0.2.0 | **0.3.0** | keeps documents in a file by default, deletes them, says when a write is saved |
 | `@blazefw/core` | 0.2.1 | **0.2.2** | `useSync` returns `saved` |
-| `create-blazefw` | 0.2.3 | **0.2.4** | the starter keeps its documents in `data/sync.db` |
+| `@blazefw/vite-plugin` | 0.3.0 | **0.3.1** | dev doesn't serve the file with the documents |
+| `create-blazefw` | 0.2.3 | **0.2.4** | the starter shows when a ping is saved, and asks for the new versions |
 
 Publish them in this order: the starter asks for the new versions of the others, and
 `pnpm -r publish` would put it first.
@@ -93,16 +94,17 @@ pnpm dev
 Once for each package in the table:
 
 ```bash
-npm dist-tag add "@blazefw/sync-server@0.2.1" latest
+npm dist-tag add "@blazefw/sync-server@0.3.0" latest
 npm dist-tag add "@blazefw/core@0.2.2" latest
+npm dist-tag add "@blazefw/vite-plugin@0.3.1" latest
 npm dist-tag add create-blazefw@0.2.4 latest
 ```
 
 ### 6. Tag
 
 ```bash
-git tag -a sync-server-v0.2.1 -m "Release sync-server 0.2.1, core 0.2.2, create-blazefw 0.2.4"
-git push origin sync-server-v0.2.1
+git tag -a sync-server-v0.3.0 -m "Release sync-server 0.3.0, core 0.2.2, vite-plugin 0.3.1, create-blazefw 0.2.4"
+git push origin sync-server-v0.3.0
 ```
 
 ### 7. Move the demo to it

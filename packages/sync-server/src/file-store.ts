@@ -9,8 +9,8 @@
  * transaction. The server tells a page that its change is saved after that.
  */
 
-import { closeSync, openSync } from "node:fs";
-import { resolve } from "node:path";
+import { closeSync, existsSync, mkdirSync, openSync, statSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import * as Automerge from "@automerge/automerge";
@@ -21,6 +21,8 @@ import { measure, TooLarge } from "./measure.js";
 /** "Blzf", so that nobody's own database is taken for one of these. */
 const APPLICATION_ID = 0x426c7a66;
 const FORMAT = 1;
+
+const DEFAULT_FOLDER = "sync-data";
 
 /** A server that is stopping may still hold the file. */
 const WAIT_FOR_FILE_MS = 5_000;
@@ -76,9 +78,9 @@ export class FileStore extends DocumentStore {
   // Documents
   // ---------------------------------------------------------------------------
 
-  protected override open(collection: string, id: string): Entry {
+  protected override readEntry(collection: string, id: string): Entry {
     const row = this.select.get(collection, id) as { data: Uint8Array } | undefined;
-    if (!row) return super.open(collection, id);
+    if (!row) return super.readEntry(collection, id);
     let bytes: number;
     let doc: Entry["doc"];
     try {
@@ -248,16 +250,58 @@ export class FileStore extends DocumentStore {
 // The file
 // ---------------------------------------------------------------------------
 
+/**
+ * Where documents go when the app doesn't say. The folder is made here, and
+ * keeps itself out of git.
+ *
+ * Without a file there, and no way to make one, this server can only do what it
+ * did before it had files: `undefined`. But when there is one, it has people's
+ * documents in it. Going on without them would show everyone empty pages, so
+ * then opening it has to work, or the server doesn't start.
+ */
+export function defaultStore(limits: DocumentStoreLimits, report: Report): FileStore | undefined {
+  const folder = resolve(DEFAULT_FOLDER);
+  const file = join(folder, "sync.db");
+  const hasDocuments = () => (statSync(file, { throwIfNoEntry: false })?.size ?? 0) > 0;
+  try {
+    if (getSqlite() && !existsSync(folder)) {
+      mkdirSync(folder);
+      writeFileSync(join(folder, ".gitignore"), "*\n");
+    }
+    const store = new FileStore(file, limits, report);
+    console.log(
+      `[blazefw] sync: documents are kept in ${file}. ` +
+        "Set `file` to keep them elsewhere, or `file: false` to keep none.",
+    );
+    return store;
+  } catch (cause) {
+    if (hasDocuments()) {
+      const { message } = cause as Error;
+      throw withCause(`${message}. Or set \`file\`, or \`file: false\` to keep no documents`, cause);
+    }
+    console.warn(
+      "[blazefw] sync: NO DOCUMENT IS KEPT. Each one is gone when its last page closes, because no file can be made. " +
+        `${(cause as Error).message.replace("[blazefw] sync: ", "")}. ` +
+        "Set `file` to a path that works, or `file: false` if this is what you want.",
+    );
+    return undefined;
+  }
+}
+
+/** Not an import, so that everything else here works on a Node without it. */
+function getSqlite(): typeof import("node:sqlite") | undefined {
+  return process.getBuiltinModule?.("node:sqlite");
+}
+
 function openFile(file: string | URL): DatabaseSync {
   if (!(file instanceof URL) && (typeof file !== "string" || file === "")) {
     throw new TypeError("[blazefw] sync: `file` must be a path or a file: URL");
   }
   const path = file instanceof URL ? fileURLToPath(file) : resolve(file);
 
-  // Not an import, so that everything else here works on a Node without it.
-  const sqlite = process.getBuiltinModule?.("node:sqlite");
+  const sqlite = getSqlite();
   if (!sqlite) {
-    throw new Error(`[blazefw] sync: \`file\` needs Node 22.13 or newer. This is ${process.version}`);
+    throw new Error(`[blazefw] sync: keeping documents needs Node 22.13 or newer. This is ${process.version}`);
   }
 
   try {

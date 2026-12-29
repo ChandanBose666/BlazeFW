@@ -76,7 +76,7 @@ const [state, update, status, saved] = useSync(
 | `offline` | no connection, and trying again. Writes are kept and sent later |
 | `refused` | the server said no. Writes are not kept |
 
-- `saved` — `true` once the server has everything this page wrote in its file, so it survives a crash of the server. Needs `@blazefw/sync-server` 0.2.1 with `file` or a `store` of your own. With an older server, or one that keeps documents in memory, it stays `false`
+- `saved` — `true` once the server has everything this page wrote in its file, so it survives a crash of the server. Needs `@blazefw/sync-server` 0.3.0. With an older server, or one that keeps documents in memory only, it stays `false`
 
 ```tsx
 <small>{saved ? 'Saved' : status === 'offline' ? 'Not saved yet, no connection' : 'Saving…'}</small>

@@ -465,7 +465,6 @@ import { createSyncServer, Refused } from '@blazefw/sync-server';
 
 createSyncServer({
   port: 4000,
-  file: 'sync.db',
   async before({ request, collection, id }) {
     const user = await userFromCookie(request.headers.get('cookie'));
     if (!user) throw new Refused(401, 'Sign in first');
@@ -483,9 +482,14 @@ value of the hook: `const [board, update, status, saved] = useSync(...)`. The re
 
 ### Where synced documents are kept
 
-`file` keeps them in one SQLite file, so they are there after everyone has left and
-after a restart. It needs Node 22.13 or newer. Without it, a document is gone when its
-last page closes. The page knows when what it wrote is in the file: that is `saved`.
+In one SQLite file, `sync-data/sync.db` where the sync server was started. So they are
+there after everyone has left and after a restart. `file: '/path/sync.db'` puts them
+elsewhere, and `file: false` keeps none. The page knows when what it wrote is in the
+file: that is `saved`. Two things to know:
+
+- **Many hosts start each deploy with a fresh disk.** There, `file` has to be on a volume.
+- **It needs Node 22.13 or newer.** On an older one the server runs, keeps nothing, and
+  says so when it starts.
 
 **What sync doesn't do yet**
 

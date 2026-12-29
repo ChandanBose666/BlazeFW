@@ -33,7 +33,7 @@ export function packageJson(opts: BaseTemplateOptions): string {
       },
       devDependencies: {
         '@blazefw/compiler': '^0.3.0',
-        '@blazefw/vite-plugin': '^0.3.0',
+        '@blazefw/vite-plugin': '^0.3.1',
         '@types/node': '^22.0.0',
         '@types/react': '^18',
         '@types/react-dom': '^18',
@@ -71,8 +71,6 @@ export function viteConfig(features: FeatureId[]): string {
     ? `
   server: {
     proxy: { '/sync': { target: 'ws://localhost:4000', ws: true } },
-    // Vite's own list, and the file with the documents. Otherwise dev would serve it.
-    fs: { deny: ['.env', '.env.*', '*.{crt,pem}', '**/.git/**', 'sync.db*'] },
   },`
     : '';
 

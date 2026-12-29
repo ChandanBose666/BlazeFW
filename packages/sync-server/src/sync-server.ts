@@ -30,7 +30,7 @@ import {
   type Before,
   type SyncAccess,
 } from "./access.js";
-import { FileStore } from "./file-store.js";
+import { defaultStore, FileStore, type Report } from "./file-store.js";
 import { TooLarge } from "./measure.js";
 import {
   DEFAULT_MAX_DOCUMENT_BYTES,
@@ -81,11 +81,12 @@ interface BaseOptions extends DocumentStoreLimits {
   /** Connections at the same time. More are told to try later. Default: 10,000 */
   maxConnections?: number;
   /**
-   * Keep documents in this file, so that they are there after everyone has left
-   * and after a restart. The folder has to exist. One server per file.
-   * Without it or a `store`, a document is gone when the last person leaves.
+   * The file that keeps documents, so that they are there after everyone has left
+   * and after a restart. Its folder has to exist. One server per file.
+   * `false` keeps none: a document is gone when the last person leaves.
+   * Default: "sync-data/sync.db" where the server was started
    */
-  file?: string | URL;
+  file?: string | URL | false;
   /** Your own place for documents, instead of `file`. */
   store?: SyncStore;
   /**
@@ -210,22 +211,20 @@ export class BlazeSyncServer {
 
   private openStore(options: BlazeSyncServerOptions): SyncStore {
     const { file, store } = options;
-    if (file !== undefined) {
-      if (store) throw new TypeError("[blazefw] sync: `file` and `store` both say where documents go. Keep one of them");
-      const files = new FileStore(file, options, (cause, c, i) => this.report(cause, c, i));
-      files.onSaved = (documents) => {
-        for (const { collection, id } of documents) {
-          for (const peer of this.rooms.get(roomKey(collection, id)) ?? []) this.confirm(peer);
-        }
-      };
-      return files;
+    if (store) {
+      if (file) throw new TypeError("[blazefw] sync: `file` and `store` both say where documents go. Keep one of them");
+      return store;
     }
-    if (store) return store;
-    console.warn(
-      "[blazefw] sync: a document is gone when the last person leaves. Pass `file: 'sync.db'` to keep them, " +
-        "or `store: new DocumentStore()` if that is what you want.",
-    );
-    return new DocumentStore(options);
+    if (file === false) return new DocumentStore(options);
+    const report: Report = (cause, collection, id) => this.report(cause, collection, id);
+    const files = file === undefined ? defaultStore(options, report) : new FileStore(file, options, report);
+    if (!files) return new DocumentStore(options);
+    files.onSaved = (documents) => {
+      for (const { collection, id } of documents) {
+        for (const peer of this.rooms.get(roomKey(collection, id)) ?? []) this.confirm(peer);
+      }
+    };
+    return files;
   }
 
   // ---------------------------------------------------------------------------

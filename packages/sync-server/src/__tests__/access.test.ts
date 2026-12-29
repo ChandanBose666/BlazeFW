@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, jest } from "@jest/globals";
+import { afterEach, describe, expect, it } from "@jest/globals";
 import * as Automerge from "@automerge/automerge";
 import { createServer } from "node:http";
 import { connect as connectTcp, type AddressInfo } from "node:net";
@@ -7,9 +7,6 @@ import { attachSyncServer, BlazeSyncServer, Refused, type BlazeSyncServerOptions
 
 type Data = { text?: string };
 type Options = Partial<Omit<BlazeSyncServerOptions, "before" | "public">> & Pick<BlazeSyncServerOptions, "before" | "public">;
-
-// These servers keep nothing, and say so.
-jest.spyOn(console, "warn").mockImplementation(() => {});
 
 let server: BlazeSyncServer | undefined;
 const errors: string[] = [];
@@ -22,7 +19,7 @@ afterEach(async () => {
 let port = 0;
 async function start(options: Options): Promise<BlazeSyncServer> {
   port = 41000 + Math.floor(Math.random() * 8000);
-  server = new BlazeSyncServer({ port, host: "127.0.0.1", onError: (e) => errors.push(e.message), ...options } as BlazeSyncServerOptions);
+  server = new BlazeSyncServer({ port, host: "127.0.0.1", file: false, onError: (e) => errors.push(e.message), ...options } as BlazeSyncServerOptions);
   await server.ready;
   return server;
 }
@@ -285,7 +282,7 @@ describe("options", () => {
     const http = createServer((_, res) => res.end("shop is open"));
     await new Promise<void>((r) => http.listen(0, "127.0.0.1", r));
     port = (http.address() as AddressInfo).port;
-    server = attachSyncServer(http, { before: ({ id }) => { if (id === "b") return "write"; throw new Refused(); } });
+    server = attachSyncServer(http, { file: false, before: ({ id }) => { if (id === "b") return "write"; throw new Refused(); } });
     await new Client("/sync/a/b").joined();
     expect(await new Client("/sync/a/c").closed()).toBe(4403);
     expect(await new Client("/sync/%/x").closed()).toBe(4404);

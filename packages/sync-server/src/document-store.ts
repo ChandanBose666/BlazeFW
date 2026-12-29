@@ -62,7 +62,7 @@ export class DocumentStore implements SyncStore {
     const key = this.key(collection, id);
     let entry = this.docs.get(key);
     if (!entry) {
-      entry = this.open(collection, id);
+      entry = this.readEntry(collection, id);
       this.docs.set(key, entry);
       this.total += entry.bytes;
     }
@@ -70,7 +70,7 @@ export class DocumentStore implements SyncStore {
   }
 
   /** A document that isn't in memory. */
-  protected open(_collection: string, _id: string): Entry {
+  protected readEntry(_collection: string, _id: string): Entry {
     return { doc: Automerge.init(), bytes: 0 };
   }
 
