@@ -8,8 +8,11 @@ import { pathToFileURL } from "node:url";
 import * as Automerge from "@automerge/automerge";
 import { FileStore } from "../file-store.js";
 
-const doc = (values: Record<string, string>) => Automerge.save(Automerge.from(values));
-const read = (bytes: Uint8Array) => Automerge.toJS(Automerge.load<Record<string, unknown>>(bytes));
+// Each text is one value, as useSync writes it. A plain string would be a CRDT of letters, which takes seconds here.
+const doc = (values: Record<string, string>) =>
+  Automerge.save(Automerge.from(Object.fromEntries(Object.entries(values).map(([k, v]) => [k, new Automerge.ImmutableString(v)]))));
+const read = (bytes: Uint8Array) =>
+  Object.fromEntries(Object.entries(Automerge.load<Record<string, unknown>>(bytes)).map(([k, v]) => [k, Automerge.isImmutableString(v) ? String(v) : v]));
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 let folder: string;

@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { WebSocket } from "ws";
 import { attachSyncServer, BlazeSyncServer, DocumentStore, Refused, type BlazeSyncServerOptions } from "../index.js";
 
-type Data = { text?: string };
+type Data = { text?: Automerge.ImmutableString };
 
 let folder: string;
 let file: string;
@@ -58,12 +58,16 @@ class Page {
     this.ws.on("close", (code) => { this.code = code; });
     this.ws.on("error", () => {});
   }
+  get text(): string | undefined {
+    return this.doc.text && String(this.doc.text);
+  }
   async joined(): Promise<this> {
     await until(() => this.order.includes("document"));
     return this;
   }
   write(text: string): void {
-    this.doc = Automerge.change(this.doc, (d) => { d.text = text; });
+    // One value, as useSync writes it. A plain string would be a CRDT of letters, which takes seconds here.
+    this.doc = Automerge.change(this.doc, (d) => { d.text = new Automerge.ImmutableString(text); });
     this.ws.send(Automerge.save(this.doc));
   }
 }
@@ -88,12 +92,12 @@ describe("a server with a file", () => {
     first.ws.close();
     await until(() => server!.documentCount === 0);
     const second = await new Page("notes/1?saved").joined();
-    expect(second.doc.text).toBe("still here");
+    expect(second.text).toBe("still here");
     second.write("and changed");
     await allSaved(1, second);
     await server!.close();
     await start();
-    expect((await new Page("notes/1").joined()).doc.text).toBe("and changed");
+    expect((await new Page("notes/1").joined()).text).toBe("and changed");
   });
 
   it("writes what came in just before it was closed", async () => {
@@ -101,10 +105,10 @@ describe("a server with a file", () => {
     const page = await new Page("notes/1").joined();
     const other = await new Page("notes/1").joined();
     for (let i = 0; i < 20; i++) page.write(`version ${i}`);
-    await until(() => other.doc.text === "version 19");
+    await until(() => other.text === "version 19");
     await server!.close();
     await start();
-    expect((await new Page("notes/1").joined()).doc.text).toBe("version 19");
+    expect((await new Page("notes/1").joined()).text).toBe("version 19");
   });
 
   it("tells a page that asks when its writes are in the file, and nobody else", async () => {
@@ -121,7 +125,7 @@ describe("a server with a file", () => {
     const db = new DatabaseSync(file);
     const { data } = db.prepare("SELECT data FROM documents").get() as { data: Uint8Array };
     db.close();
-    expect(Automerge.load<Data>(data).text).toBe("ab");
+    expect(String(Automerge.load<Data>(data).text)).toBe("ab");
     expect(program.order.every((what) => what === "document")).toBe(true);
   });
 
@@ -171,7 +175,7 @@ describe("a server with a file", () => {
     await until(() => page.code === 1011);
     expect(page.order).toEqual([]);
     expect(errors).toEqual([expect.stringContaining("notes/bad is damaged")]);
-    expect((await new Page("notes/good").joined()).doc.text).toBe("good");
+    expect((await new Page("notes/good").joined()).text).toBe("good");
     expect(server!.peerCount).toBe(1);
   });
 
@@ -189,7 +193,7 @@ describe("a server with a file", () => {
     await until(() => b.code === 1013);
     a.ws.close();
     await until(() => server!.documentCount === 0);
-    expect((await new Page("notes/b").joined()).doc.text).toBe("b".repeat(60_000));
+    expect((await new Page("notes/b").joined()).text).toBe("b".repeat(60_000));
   });
 
   it("takes a change back when the file is full, and people can still read", async () => {
@@ -200,7 +204,7 @@ describe("a server with a file", () => {
     page.write(Array.from({ length: 9000 }, () => Math.random().toString(36).slice(2)).join(""));
     await until(() => page.order.includes("rejected"));
     expect(errors.at(-1)).toMatch(/maxFileBytes/);
-    expect((await new Page("notes/1").joined()).doc.text).toBe("small");
+    expect((await new Page("notes/1").joined()).text).toBe("small");
   });
 
   it("deletes a document for good, and lets go of the pages that have it open", async () => {
@@ -218,8 +222,8 @@ describe("a server with a file", () => {
     expect(other.code).toBeUndefined();
     await server!.close();
     await start();
-    expect((await new Page("notes/1").joined()).doc.text).toBeUndefined();
-    expect((await new Page("notes/2").joined()).doc.text).toBe("kept");
+    expect((await new Page("notes/1").joined()).text).toBeUndefined();
+    expect((await new Page("notes/2").joined()).text).toBe("kept");
   });
 
   it("lets go of the file when its port is taken", async () => {
@@ -273,7 +277,7 @@ describe("where documents go when the app doesn't say", () => {
     expect(readdirSync("sync-data").sort()).toEqual([".gitignore", "sync.db"]);
     expect(readFileSync("sync-data/.gitignore", "utf8")).toBe("*\n");
     await byDefault();
-    expect((await new Page("notes/1").joined()).doc.text).toBe("kept");
+    expect((await new Page("notes/1").joined()).text).toBe("kept");
     expect(log.mock.calls).toEqual(Array(2).fill([expect.stringContaining(`documents are kept in ${place()}. `)]));
     expect(warn).not.toHaveBeenCalled();
   });
