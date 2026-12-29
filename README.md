@@ -465,6 +465,7 @@ import { createSyncServer, Refused } from '@blazefw/sync-server';
 
 createSyncServer({
   port: 4000,
+  file: 'sync.db',
   async before({ request, collection, id }) {
     const user = await userFromCookie(request.headers.get('cookie'));
     if (!user) throw new Refused(401, 'Sign in first');
@@ -477,20 +478,26 @@ createSyncServer({
 ```
 
 `public: true` in its place lets everyone in. The page sees a refusal as the third
-value of the hook: `const [board, update, status] = useSync(...)`. The rest is in
+value of the hook: `const [board, update, status, saved] = useSync(...)`. The rest is in
 [the sync server's README](packages/sync-server/README.md).
+
+### Where synced documents are kept
+
+`file` keeps them in one SQLite file, so they are there after everyone has left and
+after a restart. It needs Node 22.13 or newer. Without it, a document is gone when its
+last page closes. The page knows when what it wrote is in the file: that is `saved`.
 
 **What sync doesn't do yet**
 
 - it merges fields, not text. When two people change the same field while apart, one
   of the two values wins, for both
-- a document is gone when the last person closes it, unless you give the server a
-  `store`
-- every change sends the whole document with its history
+- every change sends the whole document with its history, so typing gets slower in a
+  long one. The history goes when everyone has left. Until then, about 8,000 letters
+  typed into one field is the limit
 
 **Task 4.1** — `@blazefw/crdt`: Automerge (Rust) → WASM via `wasm-pack`; `CrdtDoc` API via `wasm-bindgen`
 **Task 4.2** — `useSync` hook in `@blazefw/core`: connects React to WASM CRDT state over WebSocket
-**Task 4.3** — `@blazefw/sync-server`: binary WebSocket server, per-document rooms, GC on disconnect
+**Task 4.3** — `@blazefw/sync-server`: binary WebSocket server, per-document rooms, documents in a SQLite file
 **Task 4.4** — Optimistic rollback: back to the server's last document on a 0xFF rejection frame
 
 ---
@@ -1010,8 +1017,8 @@ cd packages/server    && pnpm test    # HTTP server                 (44 tests)
 cd packages/crdt      && cargo test   # CRDT WASM bridge            (12 tests)
 cd packages/web       && pnpm test    # Web renderer                (37 tests)
 cd packages/email     && pnpm test    # Email renderer              (52 tests)
-cd packages/core      && pnpm test    # useSync hook + loader       (40 tests)
-cd packages/sync-server && pnpm test  # WebSocket sync server       (51 tests)
+cd packages/core      && pnpm test    # useSync hook + loader       (45 tests)
+cd packages/sync-server && pnpm test  # WebSocket sync server       (90 tests)
 cd packages/sidecar   && pnpm test    # Sidecar Worker              (49 tests)
 cd packages/inspector && pnpm test    # BlazeFW Inspector           (59 tests)
 cd packages/snapshot  && pnpm test    # Snapshot Boundary           (39 tests)
@@ -1155,7 +1162,7 @@ A GitHub Actions workflow (`.github/workflows/deploy.yml`) runs on every push an
 | 5 | Production Dockerfile — multi-stage, `node:22-slim`, non-root, HEALTHCHECK |
 
 Next on the server roadmap: Fly.io deploy + operations (Phase 2), compiler
-RPC-stub emission + registry manifest (Phase 1.5), CRDT sync persistence (Phase 3).
+RPC-stub emission + registry manifest (Phase 1.5).
 
 ---
 

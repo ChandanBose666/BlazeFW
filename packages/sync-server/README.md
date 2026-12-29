@@ -1,6 +1,6 @@
 # @blazefw/sync-server
 
-BlazeFW WebSocket sync server — the binary CRDT transport for Zero-Fetch Sync. Decides who may use a document, keeps the people on it in step, refuses what it can't merge, and forgets a document when the last person has left.
+BlazeFW WebSocket sync server — the binary CRDT transport for Zero-Fetch Sync. Decides who may use a document, keeps the people on it in step, refuses what it can't merge, and keeps documents in a file if you name one.
 
 ## Installation
 
@@ -8,7 +8,7 @@ BlazeFW WebSocket sync server — the binary CRDT transport for Zero-Fetch Sync.
 npm install @blazefw/sync-server
 ```
 
-Works in Node.js 20+. No browser support (this is a server-side package).
+Works in Node.js 20+, and needs 22.13+ to keep documents in a file. No browser support (this is a server-side package).
 
 ## Quick start
 
@@ -17,6 +17,7 @@ import { createSyncServer, Refused } from '@blazefw/sync-server';
 
 const server = createSyncServer({
   port: 3001,
+  file: 'sync.db',
   async before({ request, collection, id }) {
     const user = await userFromCookie(request.headers.get('cookie'));
     if (!user) throw new Refused(401, 'Sign in first');
@@ -36,7 +37,7 @@ import { createServer } from 'node:http';
 import { attachSyncServer } from '@blazefw/sync-server';
 
 const http = createServer(app);
-attachSyncServer(http, { before });
+attachSyncServer(http, { before, file: 'sync.db' });
 http.listen(3000);
 ```
 
@@ -86,8 +87,9 @@ Programs that aren't browsers can send any `Origin` or none. Only `before` stops
 | `recheckSeconds` | `60` | |
 | `maxConnections` | `10_000` | more are told to try later |
 | `maxDocumentBytes` | `32_000_000` | one document in memory, with its history. A change past it is rejected |
-| `maxTotalBytes` | `128_000_000` | all documents together. At this setting the process can grow to about 1 GB |
-| `store` | in memory | see below |
+| `maxTotalBytes` | `128_000_000` | all open documents together. At this setting the process can grow to about 1 GB. With a `file`, whoever opens one more is told to try later |
+| `file` | none | keep documents in this file, see below |
+| `store` | in memory | your own place for them, see below |
 | `onError` | logs to the console | `(err, collection, id) => void` |
 
 There is no limit on how often someone sends a change. A person who may write can keep the server busy.
@@ -97,12 +99,55 @@ server.ready;          // a promise: listening
 server.peerCount;      // people connected and let in
 server.documentCount;  // documents in memory
 server.recheck();      // ask `before` again for everyone
-server.close();
+server.deleteDocument(collection, id); // a promise: for good
+server.close();        // a promise: everything written
 ```
 
 ## Keeping documents
 
-By default a document lives in memory and is gone when the last person leaves. `store` puts another place there. Its methods are synchronous, so files or SQLite fit, and a database over the network doesn't:
+```ts
+createSyncServer({ before, file: 'sync.db' });
+```
+
+With `file`, a document is still there after everyone has left, after a restart and after a crash. Without it, a document is gone when its last page closes, and the server says so when it starts.
+
+- **It is one SQLite file.** It needs Node 22.13 or newer, and nothing to install. Node 22 prints a warning that SQLite is experimental there, newer versions don't.
+- **The folder has to exist.** So a disk that isn't mounted is an error at the start, and not a file in the wrong place. A relative path starts where you start the server. A `file:` URL works too: `new URL('../data/sync.db', import.meta.url)`.
+- **Don't put it where your web server finds it.** It holds every document, and `before` doesn't guard it.
+- **One server per file.** A second one waits 5 seconds for the first to stop, and then doesn't start. A disk shared over the network may not tell them apart, so use a local one.
+- **Writes** happen a moment after a change, up to ten times a second, less often when the disk is slow. When the disk is full, changes stay in memory, `onError` hears of it, and the server goes on trying.
+- **To stop**, call `await server.close()`. It writes what is left, and rejects if it can't.
+- **To copy the file**, stop the server first. While it runs, and after a crash, `sync.db-wal` belongs to it: keep the two together.
+- **Nothing limits the size of the file.** `before` decides which documents there can be, so don't let strangers pick any `id`.
+
+### Is it saved?
+
+`useSync` returns a fourth value for that:
+
+```tsx
+const [doc, update, status, saved] = useSync('notes', id);
+<small>{saved ? 'Saved' : 'Saving…'}</small>
+```
+
+`saved` is true once every write of this page is in the file. It is false while the page is offline with new changes or the disk is full, and always false when the server keeps documents in memory only.
+
+### Deleting
+
+```ts
+await server.deleteDocument('notes', id);
+```
+
+This deletes the document for good. Pages that have it open are disconnected, and `useSync` stops with `status` `'refused'`. A page that was offline at that moment still has its copy and sends it when it is back, so have `before` refuse documents that shouldn't come back.
+
+### Long documents
+
+A document holds every value that each field ever had. For `useSync` that is the whole text of the field for each letter, so typing gets slower as the document grows, and at about 8,000 letters typed into one field it reaches the default `maxDocumentBytes`. From then on changes to it are rejected.
+
+With `file`, the server drops that history as soon as nobody has the document open, and keeps the values. A page that was offline meanwhile still merges as before: its new changes count, and its old values don't come back. This is for documents of plain fields, as `useSync` writes them. One with lists, nested objects, counters or deleted fields keeps its history.
+
+### Your own place
+
+`store` puts documents somewhere else. Its methods are synchronous, so a database over the network doesn't fit:
 
 ```ts
 import { createSyncServer, type SyncStore } from '@blazefw/sync-server';
@@ -117,9 +162,9 @@ const store: SyncStore = {
 createSyncServer({ before, store });
 ```
 
-`maxDocumentBytes` and `maxTotalBytes` are the built-in store's. With your own, only a message of twice `maxDocumentBytes` is refused for you.
+`maxDocumentBytes` and `maxTotalBytes` aren't checked for it. Only a message of twice `maxDocumentBytes` is refused for you. When `merge` returns, pages are told that the change is saved. `deleteDocument` doesn't work with it, because `delete` means that everyone has left.
 
-`DocumentStore`, the built-in one, is exported as well.
+`DocumentStore`, the one in memory, is exported as well. `store: new DocumentStore()` says that documents needn't last, and the server starts without the warning.
 
 ## Protocol
 
@@ -127,20 +172,21 @@ createSyncServer({ before, store });
 ws://<host>:<port>/sync/<collection>/<id>
 ```
 
-Both names are decoded with `decodeURIComponent`.
+Both names are decoded with `decodeURIComponent`. Add `?saved` to hear when your changes are saved.
 
 | Direction | Frame | Meaning |
 |---|---|---|
 | Server → Client | binary | the whole document: on connect, and after a change by someone else |
 | Server → Client | `0xFF` single byte (`REJECTION_FRAME`) | the change was rejected. The document follows |
+| Server → Client | text, `{"saved":2}` | the first 2 messages of this connection are in the file, or were rejected. Only with `?saved` in the address |
 | Client → Server | binary | an Automerge document or change to merge |
 
 | Close code | Meaning | `useSync` |
 |---|---|---|
-| `4000` + an HTTP status | refused by `before` or `origins`, or no such address (`4404`) | stops |
+| `4000` + an HTTP status | refused by `before` or `origins`, no such address (`4404`), or deleted (`4410`) | stops |
 | `1009` | a message far over `maxDocumentBytes` | drops that change, connects again |
-| `1011` | `before` failed | connects again |
-| `1013` | `maxConnections` reached | connects again |
+| `1011` | `before` failed, or the document can't be read | connects again |
+| `1013` | `maxConnections` or `maxTotalBytes` reached | connects again |
 
 A client that reads slowly gets the latest document and not every one in between.
 

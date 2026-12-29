@@ -97,11 +97,25 @@ describe("compact", () => {
     }
   });
 
+  it("works again after a page brought the old history back", () => {
+    let doc = typed(1000, set(Automerge.init(), "title", "t"));
+    const page = copy(doc);
+    for (let i = 0; i < 3; i++) {
+      // From the file, as after a restart: Automerge counts differently then.
+      doc = copy(small(doc)!);
+      doc = Automerge.merge(doc, set(copy(page), "title", `from the page ${i}`));
+      expect(measure(Automerge.save(doc), Infinity)).toBeGreaterThan(256_000);
+    }
+    const after = small(doc)!;
+    expect(values(after)).toEqual(values(doc));
+  });
+
   it("doesn't touch what it can't rebuild", () => {
     const deleted = Automerge.change(set(typed(1000), "gone", "x"), (d) => {
       delete d.gone;
     });
     expect(small(deleted)).toBeUndefined();
+    expect(small(copy(deleted))).toBeUndefined();
     expect(small(set(typed(1000), "list", ["a"]))).toBeUndefined();
     expect(small(set(typed(1000), "count", new Automerge.Counter(3)))).toBeUndefined();
     expect(small(set(typed(1000), "when", new Date(0)))).toBeUndefined();

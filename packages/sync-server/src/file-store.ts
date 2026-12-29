@@ -25,9 +25,9 @@ const FORMAT = 1;
 /** A server that is stopping may still hold the file. */
 const WAIT_FOR_FILE_MS = 5_000;
 
-/** Between two writes. Longer when writing is slow, so that it takes a tenth of the time at most. */
+/** Between two writes: ten times what the last one took, within these. */
 const PAUSE_MIN_MS = 100;
-const PAUSE_MAX_MS = 5_000;
+const PAUSE_MAX_MS = 1_000;
 const RETRY_MS = 2_000;
 /** While it keeps failing, say so this often. */
 const REPORT_EVERY_MS = 60_000;
@@ -267,7 +267,7 @@ function openFile(file: string | URL): DatabaseSync {
   } catch (cause) {
     const { code } = cause as NodeJS.ErrnoException;
     if (code === "ENOENT") throw withCause(`[blazefw] sync: the folder of ${path} doesn't exist`, cause);
-    if (code !== "EEXIST") throw withCause(`[blazefw] sync: can't create ${path}`, cause);
+    if (code !== "EEXIST") throw withCause(`[blazefw] sync: can't create ${path} (${code})`, cause);
   }
 
   let db: DatabaseSync | undefined;
@@ -303,6 +303,7 @@ function openFile(file: string | URL): DatabaseSync {
     const why: Record<number, string> = {
       5: "Another sync server uses it. Each one needs its own file",
       8: "It can't be written",
+      10: "The disk refuses to read or write it",
       14: "It can't be opened",
       26: "It isn't a file that a sync server made, or it is damaged",
     };

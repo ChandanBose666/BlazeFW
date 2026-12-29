@@ -9,7 +9,9 @@
  * A page that was offline may still hold the old history, with changes nobody
  * has seen. So each value keeps the counter of the change that wrote it. When
  * two documents are merged, Automerge lets the higher counter win, so an old
- * value still loses to a newer one and a change made offline still counts.
+ * value still loses to a newer one and a change made offline still counts. The
+ * exception is a deletion made offline, which finds nothing to delete. `useSync`
+ * has no deletions.
  */
 
 import * as Automerge from "@automerge/automerge";
@@ -99,13 +101,19 @@ function readFields(doc: Doc): Field[] | undefined {
 
 /**
  * A deleted field leaves no trace but its history. Without it, a page that was
- * offline would bring the field back. Deletions are counted in the changes, and
- * aren't among the operations a document lists.
+ * offline would bring the field back.
+ *
+ * The quick answer: deletions are counted in the changes, and aren't among the
+ * operations a document lists. After loading, Automerge counts too many for a
+ * change that `compact` wrote, so when the numbers differ, look.
  */
 function onlySets(doc: Doc): boolean {
   const changes = Automerge.getChangesMetaSince(doc, []);
   const operations = changes.reduce((n, { startOp, maxOp }) => n + maxOp - startOp + 1, 0);
-  return operations === Automerge.stats(doc).numOps;
+  if (operations === Automerge.stats(doc).numOps) return true;
+  return Automerge.getAllChanges(doc).every((change) =>
+    Automerge.decodeChange(change).ops.every((op) => (op.action as string) !== "del"),
+  );
 }
 
 function withoutRepeats(fields: Field[]): Field[][] {

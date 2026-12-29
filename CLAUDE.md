@@ -257,10 +257,15 @@ All four tasks of Phase 6 (Accessibility Layer) are done:
 - Nothing a client sends may end the process: the `error` listener goes on the socket first, and `parseUrl` and `before` can't throw out of `handleConnection`
 - `measure.ts` reads an Automerge file's column table to know its size in memory before loading it: 20 KB can unpack to 20 MB
 - Protocol: connect → server sends full snapshot; subsequent binary frames = whole documents → merge + broadcast
+- `file`: `FileStore` (file-store.ts) extends `DocumentStore`. One SQLite file through `node:sqlite`, because it brings atomic writes, recovery and a lock that the system frees after a crash. `locking_mode = EXCLUSIVE` keeps a second server out, `synchronous = FULL` makes a confirmed write survive a power cut
+- Open documents are merged in memory. Changed ones are written together, at most every 100 ms (up to 1 s when writing is slow). A failed write stays queued and is tried again
+- `compact.ts`: when everyone has left, a long document loses its history. Each value keeps the counter of the change that wrote it, so a page that was offline still merges right
+- Opt-in, with a warning at the start: a file on a container's own disk would look like storage and isn't
+- Confirmations: a client that adds `?saved` to the address gets the text frame `{"saved":n}`, n = messages of this connection. Older clients never see one
 - `DocumentStore`: in-memory Map keyed by `JSON.stringify([collection, id])` → Automerge document; `getBytes()`, `merge()`, `delete()`, `has()`, `size`
-- `BlazeSyncServer`: wraps WebSocketServer; exposes `ready: Promise<void>` (await before connecting clients); `peerCount`, `documentCount`, `close()`
+- `BlazeSyncServer`: wraps WebSocketServer; exposes `ready: Promise<void>` (await before connecting clients); `peerCount`, `documentCount`, `deleteDocument()`, `close()`
 - Factory helpers: `createSyncServer(opts)` (standalone) and `attachSyncServer(httpServer, opts)` (shared port with Express/Fastify)
-- GC: when last peer for a (collection, id) disconnects, the document is evicted from the store
+- GC: when last peer for a (collection, id) disconnects, the document leaves memory (`store.delete`), and stays in the file
 - Broadcast excludes the sender — no echo
 - URL scheme: `ws://<host>:<port>/sync/<collection>/<id>` — decoded with `decodeURIComponent`; invalid URLs close with code 4404
 - `pathPrefix` configurable (default `/sync`)
@@ -270,10 +275,11 @@ All four tasks of Phase 6 (Accessibility Layer) are done:
 - Package: `packages/core` (`@blazefw/core`), TypeScript ESM, peer depends on React ^18||^19
 - `crdt-loader.ts` — singleton async loader for the WASM module; init runs exactly once even with concurrent hook mounts; uses a module-level promise to dedup concurrent calls
 - `sync-session.ts` — `SyncSession`: one document from mount to unmount or switch, with its doc, socket, early writes and pending keys. Nothing is shared between two documents
-- `use-sync.ts` — `useSync(collection, id, options?)` returns `[state, update, status]`; `state` and `status` count only for the document asked for
+- `use-sync.ts` — `useSync(collection, id, options?)` returns `[state, update, status, saved]`; all but `update` count only for the document asked for
   - `state`: `Record<string, string>` — snapshot of all root CRDT keys, updated on every incoming frame
   - `update(key, value)`: applies local change to doc, shows it, sends `doc.save()` bytes to server over WebSocket. Before the first frame it is kept, and applied unless the key already holds text
-- WebSocket URL: `ws[s]://<host>/sync/<collection>/<id>` (auto wss on HTTPS); overridable via `options.serverUrl`
+- `saved`: the server confirmed as many messages as this connection sent, and nothing waits to be sent
+- WebSocket URL: `ws[s]://<host>/sync/<collection>/<id>?saved` (auto wss on HTTPS); overridable via `options.serverUrl`
 - Every binary frame from the server is the whole document → merged via `CrdtDoc.merge()`
 - Empty binary frame (0 bytes) = server signals empty doc → hooks dispatches ready with empty state
 - WASM memory is freed (`doc.free()`) on hook unmount via `useEffect` cleanup

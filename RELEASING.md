@@ -17,12 +17,12 @@ How to publish the `@blazefw/*` packages (and `create-blazefw`) to npm.
 
 | Package | npm now | this release | why it changed |
 |---|---|---|---|
-| `@blazefw/compiler` | 0.2.0 | **0.3.0** | stops at checks that a visitor can skip, names what goes to the browser whole, reads more types |
-| `@blazefw/vite-plugin` | 0.2.0 | **0.3.0** | the same, across files; `.env` in dev; notices an outdated server build; `base` |
-| `@blazefw/server` | 0.2.0 | **0.2.1** | goes on after a promise nobody awaited; `base`, compression, logs every kind of throw |
-| `create-blazefw` | 0.2.2 | **0.2.3** | asks for the new versions of the others; its README says where secrets go |
+| `@blazefw/sync-server` | 0.2.0 | **0.2.1** | keeps documents in a file, deletes them, says when a write is saved |
+| `@blazefw/core` | 0.2.1 | **0.2.2** | `useSync` returns `saved` |
+| `create-blazefw` | 0.2.3 | **0.2.4** | the starter keeps its documents in `data/sync.db` |
 
-Publish them together: the starter asks for the new versions of the others.
+Publish them in this order: the starter asks for the new versions of the others, and
+`pnpm -r publish` would put it first.
 
 Don't publish `@blazefw/crdt` from a checkout without a WASM build: it has no
 `prepack`, so that would publish its stub.
@@ -82,6 +82,7 @@ pnpm dev
 
 - Open the page in two tabs and press Ping in one. Both show the time.
 - Stop the sync server, press Ping, start it again. The other tab catches up.
+- Close both tabs, then open one: the last ping is still there, and it says "saved".
 - Put a second `useSync('other', 'x')` in the page: the console says that sync refused it.
 - Press "Ask the server". It says how long the server has been up.
 - Nothing red in the browser console.
@@ -92,17 +93,16 @@ pnpm dev
 Once for each package in the table:
 
 ```bash
-npm dist-tag add "@blazefw/compiler@0.3.0" latest
-npm dist-tag add "@blazefw/vite-plugin@0.3.0" latest
-npm dist-tag add "@blazefw/server@0.2.1" latest
-npm dist-tag add create-blazefw@0.2.3 latest
+npm dist-tag add "@blazefw/sync-server@0.2.1" latest
+npm dist-tag add "@blazefw/core@0.2.2" latest
+npm dist-tag add create-blazefw@0.2.4 latest
 ```
 
 ### 6. Tag
 
 ```bash
-git tag -a v0.3.0 -m "Release v0.3.0"
-git push origin v0.3.0
+git tag -a sync-server-v0.2.1 -m "Release sync-server 0.2.1, core 0.2.2, create-blazefw 0.2.4"
+git push origin sync-server-v0.2.1
 ```
 
 ### 7. Move the demo to it
