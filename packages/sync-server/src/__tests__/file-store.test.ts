@@ -354,6 +354,7 @@ describe("the file", () => {
   it("needs a path, and a Node that has SQLite", () => {
     expect(() => start("")).toThrow(TypeError);
     expect(() => start(null as unknown as string)).toThrow(TypeError);
+    expect(() => start(file, { maxFileBytes: NaN })).toThrow(/maxFileBytes must be/);
     const builtin = jest.spyOn(process, "getBuiltinModule").mockReturnValue(undefined as never);
     expect(() => start()).toThrow(/needs Node 22\.13/);
     builtin.mockRestore();

@@ -79,6 +79,8 @@ export class FileStore extends DocumentStore {
   ) {
     super(limits);
     this.maxFile = limits.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
+    // NaN, from a setting that isn't there, would mean no limit at all.
+    if (!(this.maxFile > 0)) throw new TypeError("[blazefw] sync: maxFileBytes must be more than 0");
     this.db = openFile(file);
     this.select = this.db.prepare("SELECT data FROM documents WHERE collection = ? AND id = ?");
     this.upsert = this.db.prepare(
@@ -323,6 +325,7 @@ export function defaultStore(limits: FileStoreLimits, report: Report): FileStore
     );
     return store;
   } catch (cause) {
+    if (cause instanceof TypeError) throw cause; // a wrong option
     if (hasDocuments()) {
       const { message } = cause as Error;
       throw withCause(`${message}. Or set \`file\`, or \`file: false\` to keep no documents`, cause);

@@ -322,7 +322,8 @@ describe("where documents go when the app doesn't say", () => {
     expect(warn).not.toHaveBeenCalled();
   }, 20_000);
 
-  it("doesn't start when a file that the app named can't be used", () => {
+  it("doesn't start when a file that the app named can't be used, or an option is wrong", () => {
+    expect(() => new BlazeSyncServer({ port: 0, public: true, maxFileBytes: NaN })).toThrow(/maxFileBytes must be/);
     expect(() => new BlazeSyncServer({ port: 0, public: true, file: "nowhere/sync.db" })).toThrow(/folder of .* doesn't exist/);
     expect(warn).not.toHaveBeenCalled();
   });
