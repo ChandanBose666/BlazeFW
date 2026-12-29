@@ -818,12 +818,127 @@ test("the build names exported functions that go to the browser whole", async ()
   const files = {
     "main.tsx": `import { refund } from "./pay.blazefw";\nimport { me } from "./accounts.blazefw";\nconsole.log(refund, me);`,
     "accounts.blazefw.ts": ADMIN["accounts.blazefw.ts"],
-    "pay.blazefw.ts": `const KEY = "plain";\nexport async function refund(id: number) { return fetch("https://pay.test/" + id, { headers: { authorization: KEY } }); }`,
+    "pay.blazefw.ts": `export async function refund(id: number) { return id * 0.9; }`,
   };
   const out = await printed(() => bundle(files));
   assert.match(out, /run in the browser.*: refund \(pay\.blazefw\.ts\)\. /);
   delete files["pay.blazefw.ts"];
   assert.doesNotMatch(await printed(() => bundle({ ...files, "main.tsx": `import { me } from "./accounts.blazefw";\nconsole.log(me);` })), /run in the browser/);
+});
+
+const KEY = `const KEY = "live_FAKE1";`;
+const PAY = `${KEY}\nexport const pay = (id: number) => fetch("https://pay.test/" + id, { headers: { authorization: KEY } });`;
+const REFUND = `export async function refund(id: number) { return (await pay(id)).status; }`;
+const ENTRY = { "main.tsx": `import { refund } from "./pay.blazefw";\nconsole.log(refund);` };
+const pkg = (name, code, manifest) => ({
+  [`node_modules/${name}/package.json`]: JSON.stringify({ name, type: "module", main: "i.js", ...manifest }),
+  [`node_modules/${name}/i.js`]: code,
+});
+const AI = pkg("acme-ai", `export class AI { constructor(o) { this.o = o; } ask() { return fetch("https://ai.test", this.o); } }`);
+const ASK = `import { ai } from "./ai";\nexport async function refund() { return ai.ask(); }`;
+
+test("a fetch with a key in another file stops the build", async () => {
+  const cases = {
+    "a helper": { "pay.ts": PAY, "pay.blazefw.ts": `import { pay } from "./pay";\n${REFUND}` },
+    "an index file": { "lib/index.ts": `export * from "./pay";`, "lib/pay.ts": PAY, "pay.blazefw.ts": `import { pay } from "./lib";\n${REFUND}` },
+    // `fmt` is read first, and leads to the index file before `pay.ts` is known.
+    "files that import each other": {
+      "lib/index.ts": `export * from "./fmt";\nexport * from "./pay";`,
+      "lib/fmt.ts": `import * as all from "./index";\nexport const fmt = (n: number) => (all ? n : 0);`,
+      "lib/pay.ts": `import { fmt } from "./index";\nconsole.log(fmt);\n${PAY}`,
+      "pay.blazefw.ts": `import { fmt } from "./lib/fmt";\nimport { pay } from "./lib";\nconsole.log(fmt);\n${REFUND}`,
+    },
+    "a class": {
+      "pay.ts": `class Client { constructor(private key: string) {} pay(id: number) { return fetch("https://pay.test/" + id, { headers: { authorization: this.key } }); } }\nexport const client = new Client("live_FAKE1");`,
+      "pay.blazefw.ts": `import { client } from "./pay";\nexport async function refund(id: number) { return client.pay(id); }`,
+    },
+    "a helper in a .blazefw file": {
+      "http.blazefw.ts": `export async function getJson(url: string, init?: RequestInit) { return (await fetch(url, init)).json(); }`,
+      "pay.blazefw.ts": `import { getJson } from "./http.blazefw";\n${KEY}\nexport async function refund(id: number) { return getJson("https://pay.test/" + id, { headers: { authorization: KEY } }); }`,
+    },
+    "a package": { ...AI, "ai.ts": `import { AI } from "acme-ai";\nexport const ai = new AI({ headers: { key: "live_FAKE1" } });`, "pay.blazefw.ts": ASK },
+  };
+  for (const [name, files] of Object.entries(cases)) {
+    await assert.rejects(bundle({ ...ENTRY, ...files }), /`refund` calls out through .*works in the browser and on the server/s, name);
+  }
+});
+
+test("each way out of an unclear fetch works", async () => {
+  const use = `import { pay } from "./pay";\n${REFUND}`;
+  const inBrowser = await bundle({ ...ENTRY, "pay.ts": PAY.replace("=> fetch", "=> window.fetch"), "pay.blazefw.ts": use });
+  assert.match(inBrowser, /window\.fetch\("https:\/\/pay\.test/);
+  for (const files of [
+    { "pay.ts": PAY.replace(`"live_FAKE1"`, `process.env.PAY_KEY ?? "live_FAKE1"`), "pay.blazefw.ts": use },
+    { "key.server.ts": `export ${KEY}`, "pay.ts": `import { KEY } from "./key.server";\n${PAY.split("\n")[1]}`, "pay.blazefw.ts": use },
+  ]) {
+    const onServer = await bundle({ ...ENTRY, ...files });
+    assert.match(onServer, /__blazefw\/refund/);
+    assert.doesNotMatch(onServer, /live_FAKE1|pay\.test/);
+  }
+  const ai = { ...ENTRY, ...AI, "ai.ts": `import { AI } from "acme-ai";\nexport const ai = new AI({});`, "pay.blazefw.ts": ASK };
+  assert.match(await bundle(ai, { packages: { browser: ["acme-ai"] } }), /ai\.test/);
+});
+
+test("packages made for pages, and ones that only mention fetch, don't count as calling out", async () => {
+  const send = `import { send } from "acme-x";\nexport async function refund() { return send(1); }`;
+  const fetches = `export const send = (x) => fetch("https://x.test/" + x);`;
+  await bundle({ ...ENTRY, ...pkg("acme-x", fetches, { peerDependencies: { react: ">=18" } }), "pay.blazefw.ts": send });
+  const mentions = `// call fetch(url) yourself\n/** new WebSocket() */\nexport class Q { fetch(o) { return o; } }\nexport const send = (x) => new Q().fetch(x);`;
+  await bundle({ ...ENTRY, ...pkg("acme-x", mentions), "pay.blazefw.ts": send });
+  for (const code of [
+    fetches,
+    `const f = (o) => o.fetch || fetch;\nexport const send = (x) => f({})(x);`,
+    `const f = fetch\nexport const send = (x) => f(x);`,
+    // Text that looks like a comment, or like a string, doesn't hide the rest.
+    `const a = "image/*", b = /["'\`]/, c = \`//\${"}"}\`;${fetches}/* MIT */`,
+  ]) {
+    await assert.rejects(bundle({ ...ENTRY, ...pkg("acme-x", code), "pay.blazefw.ts": send }), /through "acme-x"/, code);
+  }
+});
+
+test("a login against the site's own address builds, with its helpers in other files", async () => {
+  const js = await bundle({
+    "main.tsx": `import { login, me } from "./auth.blazefw";\nconsole.log(login, me);`,
+    "lib/config.ts": `export const API = "/api";\nexport const routes = { me: API + "/me", user: (id: number) => \`\${API}/users/\${id}\` };`,
+    "lib/token.ts": `import { post } from "./http";\nlet token = "";\nexport const getToken = () => token;\nexport async function renew() { token = await post("/renew", {}); }`,
+    "lib/http.ts": `import { API } from "./config";\nimport { getToken, renew } from "./token";
+export class ApiError extends Error {}
+export async function post(path: string, body: unknown): Promise<any> {
+  const r = await fetch(API + path, { method: "POST", headers: { "content-type": "application/json", authorization: \`Bearer \${getToken()}\` }, body: JSON.stringify(body) });
+  if (r.status === 401) { await renew(); return post(path, body); }
+  if (!r.ok) throw new ApiError(\`HTTP \${r.status}\`);
+  return r.json();
+}`,
+    "auth.blazefw.ts": `import { post } from "./lib/http";\nimport { routes } from "./lib/config";
+export async function login(email: string, password: string) { return post("/login", { email, password }); }
+export async function me() { return (await fetch(routes.me)).json(); }`,
+  });
+  assert.match(js, /\/login/);
+});
+
+test("dev refuses an unclear fetch, and follows an edit of the helper", async () => {
+  const config = app({ ...ENTRY, "pay.ts": PAY, "pay.blazefw.ts": `import { pay } from "./pay";\n${REFUND}` });
+  const dev = await createServer({ ...config, server: { port: 0, host: "127.0.0.1", ws: false }, optimizeDeps: { noDiscovery: true } });
+  await dev.listen();
+  try {
+    const read = async () => {
+      const res = await fetch(`http://127.0.0.1:${dev.httpServer.address().port}/pay.blazefw.ts`);
+      return [res.status, await res.text()];
+    };
+    const [status, text] = await read();
+    assert.equal(status, 500);
+    assert.match(text, /works in the browser and on the server/);
+    // Write again now and then: a watcher that is still starting misses the first one.
+    let now = status;
+    for (let i = 0; i < 100 && now !== 200; i++) {
+      if (i % 20 === 0) writeFileSync(join(config.root, "pay.ts"), `${PAY.replace("=> fetch", "=> window.fetch")}// ${i}\n`);
+      await new Promise((r) => setTimeout(r, 100));
+      [now] = await read();
+    }
+    assert.equal(now, 200);
+  } finally {
+    await dev.close();
+  }
 });
 
 test("the server build notices what changed since the browser build", async () => {

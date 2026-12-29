@@ -66,7 +66,7 @@ export interface BlazefwPluginOptions {
   /**
    * The plugin works out by itself which packages only run on a server. Correct
    * it here: `server` keeps more packages out of the browser, `browser` allows
-   * one it took for a server package.
+   * one it took for a server package, or one that calls out from the browser.
    */
   packages?: PackageOptions;
 }
@@ -186,8 +186,9 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
     };
     const server = await graph.serverImports(file, code, withPlugins);
     const calls = await graph.callImports(file, code, withPlugins);
-    const known = [...server.known, ...calls.known];
-    const files = [...new Set([...server.files, ...calls.files])];
+    const outside = await graph.outsideImports(file, code, withPlugins);
+    const known = [...server.known, ...calls.known, ...outside.known];
+    const files = [...new Set([...server.files, ...calls.files, ...outside.files])];
     // A helper that starts or stops using a server package changes the split.
     for (const helper of files) ctx.addWatchFile(helper);
     helpersOf.set(file, files);

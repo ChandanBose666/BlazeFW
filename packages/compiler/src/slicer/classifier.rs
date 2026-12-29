@@ -8,6 +8,7 @@ use crate::scanner::CapabilityScanner;
 use crate::secret_scanner::{str_value, SecretScanner};
 use crate::triggers::is_server_module;
 use super::browser_checks::{guarded_call, is_guard, CallImports, Calls};
+use super::reach::{self, Outside, Reach};
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -58,6 +59,9 @@ pub struct ServerImport {
     /// from another `.blazefw` file or through an ordinary one.
     #[serde(default)]
     pub calls: bool,
+    /// Not server code either: these names call out with `fetch`. See `reach.rs`.
+    #[serde(default)]
+    pub outside: Option<Outside>,
 }
 
 /// Which imported names are server code: the built-in list plus `ServerImport`s.
@@ -65,6 +69,7 @@ pub(crate) struct ServerImports {
     known: HashMap<String, Option<HashSet<String>>>,
     browser: HashSet<String>,
     calls: CallImports,
+    outside: Vec<(String, Option<HashSet<String>>, Outside)>,
 }
 
 impl ServerImports {
@@ -72,7 +77,7 @@ impl ServerImports {
         let names = |calls: bool| {
             known
                 .iter()
-                .filter(|k| !k.browser && k.calls == calls)
+                .filter(|k| !k.browser && k.calls == calls && k.outside.is_none())
                 .map(|k| (k.source.clone(), k.names.as_ref().map(|n| n.iter().cloned().collect())))
                 .collect()
         };
@@ -80,7 +85,35 @@ impl ServerImports {
             known: names(false),
             browser: known.iter().filter(|k| k.browser).map(|k| k.source.clone()).collect(),
             calls: names(true),
+            outside: known
+                .iter()
+                .filter_map(|k| {
+                    let names = k.names.as_ref().map(|n| n.iter().cloned().collect());
+                    Some((k.source.clone(), names, k.outside.clone()?))
+                })
+                .collect(),
         }
+    }
+
+    /// How `import { name } from source` calls out, if it does.
+    pub(crate) fn outside(&self, source: &str, name: &str) -> Option<Outside> {
+        Outside::worst(self.outside.iter().filter_map(|(s, names, how)| {
+            let hit = s == source && names.as_ref().is_none_or(|n| n.contains(name));
+            hit.then(|| how.clone())
+        }))
+    }
+
+    /// The worst that anything from `source` does.
+    pub(crate) fn outside_any(&self, source: &str) -> Option<Outside> {
+        Outside::worst(self.outside.iter().filter(|(s, ..)| s == source).map(|o| o.2.clone()))
+    }
+
+    pub(crate) fn outside_of(
+        &self,
+        source: &str,
+    ) -> impl Iterator<Item = (&Option<HashSet<String>>, &Outside)> {
+        let source = source.to_string();
+        self.outside.iter().filter(move |o| o.0 == source).map(|(_, names, how)| (names, how))
     }
 
     /// Does `import { name } from source` call the server?
@@ -148,12 +181,15 @@ pub(crate) struct ItemInfo {
     pub is_import: bool,
     /// Uses hooks or produces JSX, so it belongs to the rendered page.
     pub ui: bool,
+    /// Runs in the browser for certain: a component or a hook. Narrower than
+    /// `ui`, which also takes an object that holds one tag, or any `x.useY()`.
+    pub page: bool,
     hook: bool,
     /// A function that returns UI. Its result cannot travel over an RPC call.
     pub component: bool,
     /// `class X extends Component`, `memo(...)`, `forwardRef(...)`.
     wrapped_component: bool,
-    returns: Returns,
+    pub returns: Returns,
     /// The server imports it uses, spelled out for error messages.
     via: Vec<String>,
     class: bool,
@@ -181,6 +217,8 @@ struct UsageCollector {
     in_function: bool,
     jsx: bool,
     hook: bool,
+    /// `useX()` or `React.useX()`, and not a method of something else.
+    own_hook: bool,
 }
 
 impl UsageCollector {
@@ -192,6 +230,7 @@ impl UsageCollector {
             in_function: false,
             jsx: false,
             hook: false,
+            own_hook: false,
         }
     }
 
@@ -265,7 +304,13 @@ impl Visit for UsageCollector {
                 Expr::Member(m) => m.prop.as_ident().map(|p| p.sym.as_ref()),
                 _ => None,
             };
-            self.hook |= name.is_some_and(is_hook_name);
+            let is_hook = name.is_some_and(is_hook_name);
+            self.hook |= is_hook;
+            self.own_hook |= is_hook
+                && match callee.as_ref() {
+                    Expr::Member(m) => matches!(m.obj.as_ref(), Expr::Ident(o) if o.sym.as_ref() == "React"),
+                    _ => true,
+                };
 
             // While the file loads, `config.set(...)` and `Object.assign(config, ...)`
             // fill `config`. Inside a function they are everyday reads and writes.
@@ -434,7 +479,7 @@ fn is_wrapped_component(item: &ModuleItem) -> bool {
 
 /// What a call to a function hands back, before anything is awaited.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Returns {
+pub(crate) enum Returns {
     /// `async`, or declared as `Promise<...>`.
     Promise,
     Value,
@@ -583,6 +628,8 @@ pub struct Classifier {
     pub errors: Vec<BoundaryError>,
     /// One entry per `module.body` item, in order.
     pub(crate) items: Vec<ItemInfo>,
+    /// How each of them calls out, in the same order.
+    pub(crate) reach: Vec<Option<Reach>>,
 }
 
 impl Classifier {
@@ -663,6 +710,11 @@ impl Classifier {
                 let component =
                     callable && usage.jsx && (capitalised || returns != Returns::Promise);
                 let ui = usage.hook || component || (usage.jsx && !callable);
+                let page = component
+                    || usage.own_hook
+                    || is_wrapped_component(item)
+                    || (usage.jsx && capitalised)
+                    || (usage.hook && names.first().is_some_and(|n| is_hook_name(n)));
                 let mut via: Vec<String> = usage
                     .refs
                     .iter()
@@ -689,6 +741,7 @@ impl Classifier {
                     writes: usage.writes,
                     names,
                     ui,
+                    page,
                     hook: usage.hook,
                     component,
                     wrapped_component: usage.jsx && is_wrapped_component(item),
@@ -888,7 +941,8 @@ impl Classifier {
             .collect();
 
         errors.sort_by_key(|e| e.span.lo);
-        Self { declarations, errors, items }
+        let reach = reach::find(module, &items, known, top, globals);
+        Self { declarations, errors, items, reach }
     }
 
     /// Exported async functions that go to the browser as they are. Someone may
@@ -909,6 +963,94 @@ impl Classifier {
         names
     }
 
+    /// Code on its way to the browser that calls out and doesn't say from where.
+    /// `gone`: items the browser doesn't get.
+    pub(crate) fn unclear_calls(&self, gone: &HashSet<usize>) -> Vec<BoundaryError> {
+        let mut errors: Vec<BoundaryError> = (0..self.items.len())
+            .filter(|i| !gone.contains(i))
+            .filter_map(|i| {
+                let (info, reach) = (&self.items[i], self.reach[i].as_ref()?);
+                let report = reach.report.as_ref()?;
+                let server_uses_it = self
+                    .items
+                    .iter()
+                    .any(|user| user.server && info.names.iter().any(|n| user.refs.contains(n)));
+                Some(BoundaryError {
+                    message: reach::message(info, reach, report, server_uses_it),
+                    span: report.span,
+                })
+            })
+            .collect();
+        errors.sort_by_key(|e| e.span.lo);
+        errors
+    }
+
+    /// Exported names that call out, and how, for the files that import this one.
+    pub(crate) fn outside_exports(&self, module: &Module, known: &ServerImports) -> Vec<(String, Outside)> {
+        let imports = reach::imports(module);
+        let local = |name: &str| match imports.get(name) {
+            Some(import) => import.outside(known),
+            None => self
+                .items
+                .iter()
+                .zip(&self.reach)
+                .find(|(i, _)| !i.is_import && i.names.iter().any(|n| n == name))
+                .and_then(|(_, r)| Some(r.as_ref()?.outside.clone())),
+        };
+        let mut out = vec![];
+        let mut add = |name: String, how: Option<Outside>| out.extend(how.map(|h| (name, h)));
+        for (item, reach) in module.body.iter().zip(&self.reach) {
+            let own = || reach.as_ref().map(|r| r.outside.clone());
+            match item {
+                ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(_)) => {
+                    for name in module_item_names(item) {
+                        add(name, own());
+                    }
+                }
+                ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultDecl(_)) => add("default".into(), own()),
+                ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultExpr(e)) => add(
+                    "default".into(),
+                    match unwrap_expr(&e.expr) {
+                        Expr::Ident(i) => local(i.sym.as_ref()),
+                        _ => own(),
+                    },
+                ),
+                ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(e)) if !e.type_only => {
+                    let source = e.src.as_ref().map(|s| str_value(s));
+                    for s in &e.specifiers {
+                        match (s, &source) {
+                            (ExportSpecifier::Named(n), _) if !n.is_type_only => {
+                                let orig = export_name(&n.orig);
+                                let how = match &source {
+                                    Some(src) => known.outside(src, &orig),
+                                    None => local(&orig),
+                                };
+                                add(n.exported.as_ref().map_or(orig, export_name), how);
+                            }
+                            (ExportSpecifier::Namespace(n), Some(src)) => {
+                                add(export_name(&n.name), known.outside_any(src));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                ModuleItem::ModuleDecl(ModuleDecl::ExportAll(e)) if !e.type_only => {
+                    for (names, how) in known.outside_of(&str_value(&e.src)) {
+                        match names {
+                            None => add("*".into(), Some(how.clone())),
+                            Some(names) => names
+                                .iter()
+                                .filter(|n| *n != "default")
+                                .for_each(|n| add(n.clone(), Some(how.clone()))),
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
     /// Exported names that lead to a server function, for the files that import
     /// this one.
     pub(crate) fn server_calls(&self, module: &Module, known: &ServerImports) -> Vec<String> {
@@ -916,6 +1058,7 @@ impl Classifier {
             known: known.known.clone(),
             browser: known.browser.clone(),
             calls: HashMap::new(),
+            outside: vec![],
         };
         all.known.extend(known.calls.clone());
         self.server_exports(module, &all)
@@ -1045,7 +1188,7 @@ pub(crate) fn is_reexport(item: &ModuleItem) -> bool {
     }
 }
 
-fn describe(item: &ItemInfo) -> String {
+pub(crate) fn describe(item: &ItemInfo) -> String {
     match item.names.first().map(String::as_str) {
         Some("default") => "the default export".to_string(),
         Some(name) => format!("`{name}`"),

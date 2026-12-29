@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, isAbsolute, join, parse } from "node:path";
-import { analyzeSource, sliceSource, type Analysis, type ServerImport } from "./bridge.js";
+import { analyzeSource, sliceSource, type Analysis, type Outside, type ServerImport } from "./bridge.js";
 import { isServerModule, matchesPackage } from "./server-modules.js";
 
 /**
@@ -21,6 +21,75 @@ export const SOURCE_FILE = /\.[cm]?[jt]sx?$/;
 export const IN_NODE_MODULES = /[\\/]node_modules[\\/]/;
 const LOADS =
   /(?:\bfrom|\bimport|(\brequire)\s*\(|\bimport\s*\()\s*["']([^"'\n]+)["']/g;
+/**
+ * Does a package's code call out? Any `fetch` counts that isn't a method, a
+ * property or a key of that name: `fetch(url)`, `o.fetch ?? fetch`, `fetch.bind(...)`.
+ */
+const CALLS_OUT =
+  /(?<![.\w$#-]|\b(?:function|async|static|get|set|import) )fetch(?![\w$-]|\s*:|\s*\([^()]*\)\s*\{)|\b(?:globalThis|window|self|global)\.fetch\b|\bnew\s+(?:[\w$]+\.)?(?:XMLHttpRequest|WebSocket)\b/;
+
+function callsOut(code: string): boolean {
+  return /\b(?:fetch|XMLHttpRequest|WebSocket)\b/.test(code) && CALLS_OUT.test(withoutText(code));
+}
+
+/** After one of these a `/` starts a regular expression, and doesn't divide. */
+const BEFORE_REGEX = /(?:^|[(,=:[!&|?{};+*%~^<>-]|\b(?:return|typeof|case|in|of|void))\s*$/;
+
+/** `code` without its comments, strings and regular expressions, which only mention things. */
+function withoutText(code: string): string {
+  const kept: string[] = [];
+  // Open `${`: how many braces are open inside each.
+  const braces: number[] = [];
+  let from = 0;
+  /** Drops everything from `start` up to `end`. */
+  const skip = (start: number, end: number) => {
+    kept.push(code.slice(from, start), " ");
+    from = end < 0 ? code.length : end;
+    return from;
+  };
+  const until = (i: number, isEnd: (c: string, i: number) => boolean) => {
+    while (i < code.length && !isEnd(code[i]!, i)) i += code[i] === "\\" ? 2 : 1;
+    return Math.min(i, code.length);
+  };
+  const template = (start: number) => {
+    const end = until(start + 1, (c, i) => c === "`" || (c === "$" && code[i + 1] === "{"));
+    if (code[end] === "$") braces.push(0);
+    return skip(start, code[end] === "$" ? end + 2 : end + 1);
+  };
+  for (let i = 0; i < code.length; ) {
+    const c = code[i]!;
+    if (c === "/" && code[i + 1] === "*") {
+      const end = code.indexOf("*/", i + 2);
+      i = skip(i, end < 0 ? -1 : end + 2);
+    } else if (c === "/" && code[i + 1] === "/") i = skip(i, code.indexOf("\n", i));
+    else if (c === '"' || c === "'") i = skip(i, until(i + 1, (e) => e === c || e === "\n") + 1);
+    else if (c === "`") i = template(i);
+    else if (c === "/" && BEFORE_REGEX.test(code.slice(Math.max(0, i - 12), i))) {
+      let inClass = false;
+      i = skip(i, until(i + 1, (e) => {
+        if (e === "[") inClass = true;
+        else if (e === "]") inClass = false;
+        return e === "\n" || (e === "/" && !inClass);
+      }) + 1);
+    } else {
+      if (braces.length > 0) {
+        if (c === "{") braces[braces.length - 1]!++;
+        else if (c === "}" && braces[braces.length - 1]!-- === 0) {
+          braces.pop();
+          i = template(i);
+          continue;
+        }
+      }
+      i++;
+    }
+  }
+  kept.push(code.slice(from));
+  return kept.join("");
+}
+
+/** `firebase/auth` → `firebase`, `@acme/api/client` → `@acme/api`. */
+const packageName = (source: string) => source.split("/", source.startsWith("@") ? 2 : 1).join("/");
+
 /** Vite leaves `require` alone in these, so a browser never loads what it names. */
 const ES_MODULE = /^\s*(?:import\b(?!\s*\()|export\b)/m;
 
@@ -36,7 +105,10 @@ export type Resolve = (source: string, importer: string) => Promise<string | und
 export interface PackageOptions {
   /** More packages to keep on the server. */
   server?: string[];
-  /** Packages that are fine in the browser although they look like server ones. */
+  /**
+   * Packages that are fine in the browser, although they look like server ones
+   * or call out by themselves.
+   */
   browser?: string[];
 }
 
@@ -47,6 +119,13 @@ interface AppFile {
   edges: Map<string, string | null>;
 }
 
+interface PackageFacts {
+  /** Only works on a server. */
+  server: boolean;
+  /** Calls out, from either side: an API client, `axios`. */
+  outside: boolean;
+}
+
 /**
  * Answers one question: which imports of this file lead to server code?
  *
@@ -55,7 +134,7 @@ interface AppFile {
  * into packages.
  */
 export class ServerGraph {
-  private readonly packages = new Map<string, Promise<boolean>>();
+  private readonly packages = new Map<string, Promise<PackageFacts>>();
   private readonly analyses = new Map<string, Promise<Analysis>>();
   private readonly calls = new Map<string, Promise<string[]>>();
 
@@ -186,6 +265,75 @@ export class ServerGraph {
     return { known: await hints(file, code), files: [...files] };
   }
 
+  /**
+   * The imports of `file` that call out with `fetch`, directly or through other
+   * files, and every file read to find out.
+   */
+  async outsideImports(
+    file: string,
+    code: string,
+    resolveWithPlugins?: Resolve,
+  ): Promise<{ known: ServerImport[]; files: string[] }> {
+    interface Seen {
+      code: string;
+      /** Specifier → the app's file or the package it leads to. */
+      edges: Map<string, { path: string } | { package: string }>;
+      exports: Analysis["outside"];
+    }
+    const files = new Map<string, Seen>();
+    const queue: [string, string][] = [[file, code]];
+    for (const [path, text] of queue) {
+      const edges: Seen["edges"] = new Map();
+      files.set(path, { code: text, edges, exports: [] });
+      for (const source of (await this.analyze(text, [])).imports) {
+        if (isServerModule(source) || matchesPackage(source, this.options.browser ?? [])) continue;
+        const target = await this.locate(source, path, resolveWithPlugins);
+        if (!target) continue;
+        if (IN_NODE_MODULES.test(target)) {
+          if ((await this.packageFacts(target)).outside) edges.set(source, { package: packageName(source) });
+          continue;
+        }
+        edges.set(source, { path: target });
+        if (!queue.some(([p]) => p === target)) {
+          queue.push([target, this.hideConstants(readFileSync(target, "utf8"))]);
+        }
+      }
+    }
+
+    const hints = ({ edges }: Seen): ServerImport[] =>
+      [...edges].flatMap(([source, to]): ServerImport[] =>
+        "package" in to
+          ? [{ source, names: null, outside: { how: "package", package: to.package } }]
+          : files.get(to.path)!.exports.map(({ name, ...outside }) => ({
+              source,
+              names: name === "*" ? null : [name],
+              outside: outside as Outside,
+            })),
+      );
+
+    // Files import each other in a circle, an index file and what it exports for
+    // one, so repeat until nothing changes.
+    for (let round = 0, changed = true; changed && round <= files.size; round++) {
+      changed = false;
+      for (const [path, f] of files) {
+        if (path === file) continue;
+        const { outside } = await this.analyze(f.code, hints(f));
+        // What else a .blazefw file does is reported when it is its turn.
+        const exports = this.isSliced(path)
+          ? outside.filter(({ how }) => how !== "package" && how !== "fetch")
+          : outside;
+        if (JSON.stringify(exports) !== JSON.stringify(f.exports)) {
+          f.exports = exports;
+          changed = true;
+        }
+      }
+    }
+    return {
+      known: hints(files.get(file)!),
+      files: [...files.keys()].filter((p) => p !== file),
+    };
+  }
+
   /** Does this package only work on a server? `false` for the app's own files. */
   async isServerPackage(source: string, importer: string): Promise<boolean> {
     return (await this.follow(source, importer)) === null;
@@ -201,7 +349,7 @@ export class ServerGraph {
     if (isServerModule(source) || matchesPackage(source, this.options.server ?? [])) return null;
     const path = await this.locate(source, importer, resolveWithPlugins);
     if (!path) return undefined;
-    if (IN_NODE_MODULES.test(path)) return (await this.isServerEntry(path)) ? null : undefined;
+    if (IN_NODE_MODULES.test(path)) return (await this.packageFacts(path)).server ? null : undefined;
     // Another .blazefw file is split as well: importing it only brings stubs.
     return this.isSliced(path) ? undefined : path;
   }
@@ -240,24 +388,31 @@ export class ServerGraph {
     return result;
   }
 
-  private isServerEntry(entry: string): Promise<boolean> {
+  private packageFacts(entry: string): Promise<PackageFacts> {
     let result = this.packages.get(entry);
-    if (!result) this.packages.set(entry, (result = this.loadsHardBuiltin(entry)));
+    if (!result) this.packages.set(entry, (result = this.readPackage(entry)));
     return result;
   }
 
-  /** Reads a package's files from its browser entry, looking for `net`, `fs`, ... */
-  private async loadsHardBuiltin(entry: string): Promise<boolean> {
+  /**
+   * Reads a package's files from its browser entry, looking for `net`, `fs`, ...
+   * and for `fetch`.
+   */
+  private async readPackage(entry: string): Promise<PackageFacts> {
     const seen = new Set([entry]);
+    // A router or a form library fetches for the page, and never on a server's behalf.
+    const forPages = needsReact(entry);
+    let outside = false;
     // A Set keeps insertion order and visits entries added along the way.
     for (const file of seen) {
       const text = readFileSync(file, "utf8");
+      outside ||= !forPages && callsOut(text);
       const isModule = ES_MODULE.test(text);
       for (const [, viaRequire, source] of text.matchAll(LOADS)) {
         if (viaRequire && isModule) continue;
         const builtin = source!.replace(/^node:/, "");
         if (HARD_BUILTINS.has(builtin)) {
-          if (!(source! in browserField(file))) return true;
+          if (!(source! in browserField(file))) return { server: true, outside };
           continue;
         }
         if (seen.size >= MAX_PACKAGE_FILES) continue;
@@ -269,32 +424,41 @@ export class ServerGraph {
         }
       }
     }
-    return false;
+    return { server: false, outside };
   }
 }
 
-const browserFields = new Map<string, Record<string, unknown>>();
+interface Manifest {
+  name?: string;
+  browser?: unknown;
+  peerDependencies?: Record<string, string>;
+  peerDependenciesMeta?: Record<string, { optional?: boolean }>;
+}
+
+const manifests = new Map<string, Manifest>();
+
+/** The package.json of the package a file belongs to. */
+function manifestOf(file: string): Manifest {
+  const dir = dirname(file);
+  let manifest = manifests.get(dir);
+  if (manifest) return manifest;
+  const path = join(dir, "package.json");
+  manifest = existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as Manifest) : {};
+  // A manifest without a name only marks a folder as ESM or CommonJS.
+  if (!manifest.name && dir !== parse(dir).root) manifest = manifestOf(dir);
+  manifests.set(dir, manifest);
+  return manifest;
+}
 
 /** The `browser` field of the package a file belongs to: what to use instead. */
 function browserField(file: string): Record<string, unknown> {
-  const dir = dirname(file);
-  let field = browserFields.get(dir);
-  if (field) return field;
-  field = {};
-  const manifest = join(dir, "package.json");
-  const pkg = existsSync(manifest)
-    ? (JSON.parse(readFileSync(manifest, "utf8")) as { name?: string; browser?: unknown })
-    : {};
-  // A manifest without a name only marks a folder as ESM or CommonJS.
-  if (pkg.name) {
-    if (typeof pkg.browser === "object" && pkg.browser !== null) {
-      field = pkg.browser as Record<string, unknown>;
-    }
-  } else if (dir !== parse(dir).root) {
-    field = browserField(dir);
-  }
-  browserFields.set(dir, field);
-  return field;
+  const { browser } = manifestOf(file);
+  return typeof browser === "object" && browser !== null ? (browser as Record<string, unknown>) : {};
+}
+
+function needsReact(file: string): boolean {
+  const { peerDependencies, peerDependenciesMeta } = manifestOf(file);
+  return Boolean(peerDependencies?.["react"]) && !peerDependenciesMeta?.["react"]?.optional;
 }
 
 /**

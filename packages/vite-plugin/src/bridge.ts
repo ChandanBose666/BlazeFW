@@ -39,7 +39,16 @@ export interface ServerImport {
   browser?: boolean;
   /** Not server code itself: these exports call server functions of another .blazefw file. */
   calls?: boolean;
+  /** Not server code either: these exports call out with `fetch`. */
+  outside?: Outside;
 }
+
+/**
+ * How code calls out: `own` to the site's own address, `given` to wherever its
+ * caller says, `package` through one that does, `fetch` for all the rest.
+ * `address` doesn't: it is a constant that holds an address of the site's own.
+ */
+export type Outside = { how: "address" | "own" | "given" | "fetch" } | { how: "package"; package: string };
 
 /** What the compiler can tell about one ordinary file, without splitting it. */
 export interface Analysis {
@@ -47,6 +56,8 @@ export interface Analysis {
   /** Exports that carry server code; `*` when they can't be told apart. */
   server_exports: string[];
   has_server_code: boolean;
+  /** Exports that call out, and how. `*` as above. */
+  outside: ({ name: string } & Outside)[];
 }
 
 // ---------------------------------------------------------------------------

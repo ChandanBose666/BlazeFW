@@ -73,7 +73,7 @@ fn is_node_env(expr: &MemberExpr) -> bool {
 }
 
 /// The property name in `a.b` and `a["b"]`.
-fn static_prop(prop: &MemberProp) -> Option<String> {
+pub(crate) fn static_prop(prop: &MemberProp) -> Option<String> {
     match prop {
         MemberProp::Ident(i) => Some(i.sym.to_string()),
         MemberProp::Computed(c) => literal_specifier(&c.expr),
