@@ -85,6 +85,7 @@ function unmount() {
 /** What the component shows now. */
 const shown = () => render()[0];
 const status = () => render()[2];
+const saved = () => render()[3];
 jest.unstable_mockModule("../crdt-loader.js", () => ({
   createDoc: async () => new FakeDoc(),
   loadDoc: async (bytes: Uint8Array) => FakeDoc.load(bytes),
@@ -96,7 +97,7 @@ class FakeSocket {
   static all: FakeSocket[] = [];
   readyState = 0;
   sent: Uint8Array[] = [];
-  onmessage!: (e: { data: ArrayBuffer }) => Promise<void>;
+  onmessage!: (e: { data: ArrayBuffer | string }) => Promise<void>;
   constructor(readonly url: string) {
     FakeSocket.last = this;
     FakeSocket.all.push(this);
@@ -109,6 +110,10 @@ class FakeSocket {
   drop(code = 1006) {
     this.readyState = 3;
     this.onclose({ code, reason: "" });
+  }
+  /** The server has this many messages in its file. */
+  confirm(count: number) {
+    return this.onmessage({ data: JSON.stringify({ saved: count }) });
   }
   /** Deliver the server's whole document. */
   receive(data: Record<string, Entry>) {
@@ -167,6 +172,79 @@ describe("useSync", () => {
     await FakeSocket.last.onmessage({ data: new Uint8Array([0xff]).buffer });
     expect(rolledBack).toEqual([["bad"]]);
     expect(shown()).toEqual({ ok: "1" });
+  });
+
+  describe("saved", () => {
+    it("is true once the server has every write in its file", async () => {
+      const [, update, , first] = useSync("c", "1", options);
+      expect(first).toBe(false);
+      await tick();
+      expect(FakeSocket.last.url).toBe("ws://x/sync/c/1?saved");
+      await FakeSocket.last.receive({});
+      expect(saved()).toBe(false);
+      await FakeSocket.last.confirm(0);
+      expect(saved()).toBe(true);
+      update("text", "a");
+      update("text", "ab");
+      expect(saved()).toBe(false);
+      await FakeSocket.last.confirm(1);
+      expect(saved()).toBe(false);
+      await FakeSocket.last.confirm(2);
+      expect(saved()).toBe(true);
+    });
+
+    it("counts what was typed before the document came", async () => {
+      const [, update] = useSync("c", "1", options);
+      update("text", "early");
+      await tick();
+      await FakeSocket.last.receive({});
+      await FakeSocket.last.confirm(0); // it left before the early write arrived
+      expect(saved()).toBe(false);
+      await FakeSocket.last.confirm(1);
+      expect(saved()).toBe(true);
+    });
+
+    it("waits for the next connection when one ends without an answer", async () => {
+      const [, update] = useSync("c", "1", options);
+      await tick();
+      const before = FakeSocket.last;
+      await before.receive({});
+      update("text", "a");
+      before.drop();
+      await before.confirm(1); // too late to count
+      expect([status(), saved()]).toEqual(["offline", false]);
+      update("text", "ab");
+      await new Promise((r) => setTimeout(r, 600));
+      const after = FakeSocket.last;
+      expect(after).not.toBe(before);
+      await after.receive({ text: ["a", 1] });
+      expect(text(after.sent[0])).toBe("ab");
+      expect(saved()).toBe(false);
+      await after.confirm(1);
+      expect([status(), saved()]).toEqual(["connected", true]);
+    });
+
+    it("is false again when the server comes back without the document", async () => {
+      const [, update] = useSync("c", "1", options);
+      await tick();
+      await FakeSocket.last.receive({});
+      update("text", "a");
+      await FakeSocket.last.confirm(1);
+      FakeSocket.last.drop();
+      expect([status(), saved()]).toEqual(["offline", true]);
+      await new Promise((r) => setTimeout(r, 600));
+      await FakeSocket.last.receive({});
+      expect([status(), saved()]).toEqual(["connected", false]);
+    });
+
+    it("stays false with a server that never says so", async () => {
+      const [, update] = useSync("c", "1", options);
+      await tick();
+      await FakeSocket.last.receive({});
+      update("text", "a");
+      await FakeSocket.last.receive({ text: ["a", 1] });
+      expect(saved()).toBe(false);
+    });
   });
 
   describe("writes made before the document has arrived", () => {
@@ -229,7 +307,7 @@ describe("useSync", () => {
       expect([state, status]).toEqual([{}, "connecting"]);
       await tick();
       const blue = FakeSocket.last;
-      expect(blue.url).toBe("ws://x/sync/rooms/blue");
+      expect(blue.url).toBe("ws://x/sync/rooms/blue?saved");
       updateRed("text", "red plan!"); // a debounced save, or an old render
       await red.receive({ text: ["late red frame", 5] });
       expect(shown()).toEqual({});

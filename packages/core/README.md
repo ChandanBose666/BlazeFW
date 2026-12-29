@@ -44,7 +44,7 @@ Every tab, device, or user connected to the same `('todos', id)` pair sees updat
 ```ts
 import { useSync } from '@blazefw/core';
 
-const [state, update, status] = useSync(
+const [state, update, status, saved] = useSync(
   'todos',       // collection name — groups documents by type
   todoId,        // document ID — unique within the collection
   {
@@ -63,7 +63,7 @@ const [state, update, status] = useSync(
 );
 ```
 
-**Returns:** `[state, update, status]`
+**Returns:** `[state, update, status, saved]`
 
 - `state` — `Record<string, string>` — snapshot of all root CRDT keys, updated on every incoming frame. When `collection` or `id` changes it is empty until the new document arrives
 - `update(key, value)` — applies the change locally (optimistic), then sends it to all peers. Each document has its own `update`: one that a timer kept from the previous document writes nothing
@@ -76,6 +76,12 @@ const [state, update, status] = useSync(
 | `offline` | no connection, and trying again. Writes are kept and sent later |
 | `refused` | the server said no. Writes are not kept |
 
+- `saved` — `true` once the server has everything this page wrote in its file, so it survives a crash of the server. Needs `@blazefw/sync-server` 0.3.0. With an older server, or one that keeps documents in memory only, it stays `false`
+
+```tsx
+<small>{saved ? 'Saved' : status === 'offline' ? 'Not saved yet, no connection' : 'Saving…'}</small>
+```
+
 ### Typing before the document has arrived
 
 Writes made while `status` is `connecting` show at once and are applied when the document arrives. The exception is a key that turns out to hold something already: that text stays, because nobody saw it yet, and `onRollback` gets the key. Disable the field while `connecting` to avoid that.
@@ -85,10 +91,10 @@ Writes made while `status` is `connecting` show at once and are applied when the
 The hook connects to:
 
 ```
-ws[s]://<host>/sync/<collection>/<id>
+ws[s]://<host>/sync/<collection>/<id>?saved
 ```
 
-On HTTPS pages it automatically uses `wss://`. Override with `options.serverUrl`.
+`?saved` asks the server to say when a write is in its file. On HTTPS pages it automatically uses `wss://`. Override with `options.serverUrl`.
 
 ### Optimistic updates and rollbacks
 

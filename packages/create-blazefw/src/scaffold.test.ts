@@ -151,6 +151,12 @@ describe('scaffold — package.json', () => {
     assert.doesNotMatch(server, /public: true/);
   });
 
+  it('keeps documents, in a place of its own on a real server, and shows when they are saved', () => {
+    const { appComponent, read } = run(['sync']);
+    assert.match(read('src/sync-server.js'), /^  file: process\.env\.SYNC_FILE,$/m);
+    assert.match(appComponent, /\[doc, ping, status, saved\] = useSync/);
+  });
+
   it('builds the server that answers the starter\'s server function, and can start it', () => {
     const { pkg, read, appComponent } = run([]);
     assert.match(appComponent, /export async function serverUptime\(\)[^}]*process\.uptime\(\)/);

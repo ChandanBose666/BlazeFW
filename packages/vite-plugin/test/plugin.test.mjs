@@ -75,6 +75,27 @@ before(async () => {
   await (await fetch(`${base}/Api.blazefw.tsx`)).text();
 });
 
+test("dev doesn't serve the documents of the sync server, whatever the app's own list says", async () => {
+  for (const deny of [undefined, ["*.key"]]) {
+    const config = app({ "main.tsx": "1;", "notes.txt": "public", ".env": "PRIVATE", "a.key": "PRIVATE" });
+    mkdirSync(join(config.root, "sync-data"));
+    for (const name of ["sync.db", "sync.db-wal"]) writeFileSync(join(config.root, "sync-data", name), "PRIVATE");
+    const server = { port: 0, host: "127.0.0.1", fs: { allow: [config.root], ...(deny && { deny }) } };
+    const dev = await createServer({ ...config, css: { postcss: {} }, server });
+    try {
+      await dev.listen();
+      const read = async (path) => (await fetch(`http://127.0.0.1:${dev.httpServer.address().port}/${path}`)).text();
+      assert.equal(await read("notes.txt"), "public");
+      const absolute = `@fs/${config.root.replaceAll("\\", "/").replace(/^\//, "")}/sync-data`;
+      for (const path of ["sync-data/sync.db", "sync-data/sync.db-wal", "sync-data/sync.db?raw", "sync-data/sync.db?import&raw", "sync-data/%73ync.db", "sync-data/SYNC.DB", `${absolute}/sync.db`, `${absolute}/sync.db?raw`, `${absolute}/sync.db?import&raw`, deny ? "a.key" : ".env"]) {
+        assert.doesNotMatch(await read(path), /PRIVATE/, path);
+      }
+    } finally {
+      await dev.close();
+    }
+  }
+});
+
 test("an edited .blazefw file reloads the page once, with the new code", async () => {
   const config = app({ "Page.blazefw.tsx": 'export const word = "before";', "main.tsx": 'import { word } from "./Page.blazefw";\nconsole.log(word);' });
   const dev = await createServer({ ...config, css: { postcss: {} }, server: { port: 0, host: "127.0.0.1" } });

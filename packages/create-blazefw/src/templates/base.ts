@@ -33,7 +33,7 @@ export function packageJson(opts: BaseTemplateOptions): string {
       },
       devDependencies: {
         '@blazefw/compiler': '^0.3.0',
-        '@blazefw/vite-plugin': '^0.3.0',
+        '@blazefw/vite-plugin': '^0.3.1',
         '@types/node': '^22.0.0',
         '@types/react': '^18',
         '@types/react-dom': '^18',
@@ -232,7 +232,7 @@ ${features.map((f) => {
           <Text variant="label">Zero-Fetch Sync</Text>
           <Text variant="caption" color="muted-fg">
             {doc.ping
-              ? \`Last ping \${doc.ping}. Open this page in a second tab to see it there too.\`
+              ? \`Last ping \${doc.ping}\${saved ? ', saved' : ''}. Every open tab shows it, and it is still here after the last one closes.\`
               : status === 'connected'
                 ? 'Connected. Press Ping, and every open tab shows it.'
                 : 'Not connected. Start the server with node src/sync-server.js.'}
@@ -254,7 +254,7 @@ const serverUrl = import.meta.env.DEV ? undefined : 'ws://localhost:4000/sync';
     : '';
 
   const syncHook = features.includes('sync')
-    ? `\n  const [doc, ping, status] = useSync('demo', 'welcome-doc', { serverUrl });\n`
+    ? `\n  const [doc, ping, status, saved] = useSync('demo', 'welcome-doc', { serverUrl });\n`
     : '';
 
   return `import { useState } from 'react';

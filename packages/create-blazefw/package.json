@@ -1,6 +1,6 @@
 {
   "name": "create-blazefw",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "type": "module",
   "description": "Create a new BlazeFW application",
   "bin": {

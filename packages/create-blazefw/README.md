@@ -88,6 +88,9 @@ The built server doesn't answer `/sync`. Run `src/sync-server.js` next to it, an
 put its address in `serverUrl` at the top of `src/App.blazefw.tsx`.
 
 - It listens on `localhost` only. Set `HOST=0.0.0.0` where others have to reach it.
+- It keeps the documents in `sync-data/sync.db`, and needs Node 22.13 or newer for that.
+  Many hosts start each deploy with a fresh disk, and then the documents are gone. There,
+  set `SYNC_FILE` to a path on a disk that stays, such as a volume.
 - `before()` in that file says who may use which document. It allows the starter's
   own document and refuses the rest, so add yours there.
 - It takes connections from pages on the same host name. For a page on another one,
@@ -123,7 +126,7 @@ npm install -D @blazefw/compiler @blazefw/vite-plugin @vitejs/plugin-react@4 vit
 
 # Add sync
 npm install @blazefw/core @blazefw/crdt
-npm install @blazefw/sync-server   # server-side
+npm install @blazefw/sync-server   # server-side, on Node 22.13+ to keep documents
 
 # Add a11y
 npm install @blazefw/a11y

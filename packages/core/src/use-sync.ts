@@ -8,12 +8,14 @@
  *  2. Opens a WebSocket to `ws[s]://<host>/sync/<collection>/<id>`.
  *  3. On connect, the server sends the current document as a binary frame.
  *  4. Later frames are the document again, merged into the local one.
- *  5. Returns `[state, update, status]` where:
+ *  5. Returns `[state, update, status, saved]` where:
  *     - `state` is a plain Record<string, string> snapshot of all root keys.
  *       It is empty until the document asked for has arrived.
  *     - `update(key, value)` applies a local change optimistically, saves
  *       the full doc, and sends the bytes to the server over the WebSocket.
  *     - `status` is "connecting", "connected", "offline" or "refused".
+ *     - `saved` is true once the server has every write of this page in its
+ *       file. Always false when the server keeps documents in memory only.
  *
  * Writes made before the document has arrived are kept. They are applied once
  * it does, except to a key that turns out to hold something already.
@@ -46,7 +48,7 @@ export type { SyncState, SyncStatus } from "./sync-session.js";
 
 export type UpdateFn = (key: string, value: string) => void;
 
-export type UseSyncResult = [state: SyncState, update: UpdateFn, status: SyncStatus];
+export type UseSyncResult = [state: SyncState, update: UpdateFn, status: SyncStatus, saved: boolean];
 
 export interface UseSyncOptions {
   /**
@@ -102,7 +104,7 @@ const NOTHING_YET: SyncState = {};
  * @param collection  Logical namespace for the document (e.g. "todos")
  * @param id          Unique document identifier within the collection
  * @param options     Optional configuration
- * @returns           [state, update, status]
+ * @returns           [state, update, status, saved]
  */
 export function useSync(
   collection: string,
@@ -112,7 +114,7 @@ export function useSync(
   // Names the document: same address, same document.
   const url = buildWsUrl(options.serverUrl, collection, id);
 
-  const [view, setView] = useState<{ url: string; state: SyncState; status: SyncStatus }>();
+  const [view, setView] = useState<{ url: string; state: SyncState; status: SyncStatus; saved: boolean }>();
   const session = useRef<{ url: string; sync: SyncSession } | null>(null);
   /** Writes made after the first render and before the effect below has run. */
   const waiting = useRef<{ url: string; writes: [key: string, value: string][] }>({ url, writes: [] });
@@ -124,7 +126,7 @@ export function useSync(
     // Forget the last session's document, or going back to it would show it stale.
     setView(undefined);
     const sync = new SyncSession(url, {
-      onChange: (state, status) => setView({ url, state, status }),
+      onChange: (state, status, saved) => setView({ url, state, status, saved }),
       onRollback: (keys) => latest.current.options.onRollback?.(keys),
       onClose: (event) => latest.current.options.onClose?.(event),
       onError(err) {
@@ -161,5 +163,7 @@ export function useSync(
   );
 
   // Until the new document's first news, `view` still holds the previous one.
-  return view?.url === url ? [view.state, update, view.status] : [NOTHING_YET, update, "connecting"];
+  return view?.url === url
+    ? [view.state, update, view.status, view.saved]
+    : [NOTHING_YET, update, "connecting", false];
 }

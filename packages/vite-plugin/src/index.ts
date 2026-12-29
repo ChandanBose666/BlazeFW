@@ -92,6 +92,11 @@ function definedConstants(define: Record<string, unknown> | undefined) {
   };
 }
 
+/** What Vite's dev server doesn't serve. An app that has its own list loses these. */
+const VITE_DENIES = [".env", ".env.*", "*.{crt,pem}", "**/.git/**"];
+/** Where @blazefw/sync-server keeps documents, with the files SQLite puts next to it. */
+const SYNC_FILES = "sync.db*";
+
 /** `./x.ts?raw` and the like ask for something other than the module. */
 const NOT_A_MODULE = /[?&](?:raw|url|worker|sharedworker)\b/;
 
@@ -226,6 +231,9 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
     config(user, { command }) {
       isServerBuild = wantsServerBuild(user, command);
       return {
+        // In dev, Vite serves any file of the project. This one holds what
+        // people wrote. Vite adds the list to the app's own, if it has one.
+        server: { fs: { deny: [...(user.server?.fs?.deny ? [] : VITE_DENIES), SYNC_FILES] } },
         ...(isServerBuild ? serverBuildConfig(user) : {}),
         // Vite bundles web workers apart, without the app's plugins.
         worker: { plugins: () => [workerPlugin] },
