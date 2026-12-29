@@ -87,6 +87,8 @@ interface BaseOptions extends DocumentStoreLimits {
    * Default: "sync-data/sync.db" where the server was started
    */
   file?: string | URL | false;
+  /** What all documents in the file may take. A change that needs more is rejected. Default: 1 GB */
+  maxFileBytes?: number;
   /** Your own place for documents, instead of `file`. */
   store?: SyncStore;
   /**

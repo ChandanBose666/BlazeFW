@@ -27,12 +27,20 @@ const DEFAULT_FOLDER = "sync-data";
 /** A server that is stopping may still hold the file. */
 const WAIT_FOR_FILE_MS = 5_000;
 
+/** What the file may hold. Strangers can make documents on a public site. */
+export const DEFAULT_MAX_FILE_BYTES = 1_000_000_000;
+
 /** Between two writes: ten times what the last one took, within these. */
 const PAUSE_MIN_MS = 100;
 const PAUSE_MAX_MS = 1_000;
 const RETRY_MS = 2_000;
 /** While it keeps failing, say so this often. */
 const REPORT_EVERY_MS = 60_000;
+
+export interface FileStoreLimits extends DocumentStoreLimits {
+  /** All documents in the file. A change that needs more is rejected. Default: 1 GB */
+  maxFileBytes?: number;
+}
 
 export type Report = (cause: unknown, collection: string, id: string) => void;
 
@@ -54,6 +62,11 @@ export class FileStore extends DocumentStore {
   private timer?: ReturnType<typeof setTimeout>;
   private nextWrite = 0;
   private reported = -Infinity;
+  private readonly maxFile: number;
+  /** Bytes in use in the file, at the last write. */
+  private used = 0;
+  /** What open documents take in it. */
+  private stored = new Map<string, number>();
   private isClosed = false;
 
   /** Called with the documents that have just been written. */
@@ -61,10 +74,11 @@ export class FileStore extends DocumentStore {
 
   constructor(
     file: string | URL,
-    limits: DocumentStoreLimits,
+    limits: FileStoreLimits,
     private readonly report: Report,
   ) {
     super(limits);
+    this.maxFile = limits.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
     this.db = openFile(file);
     this.select = this.db.prepare("SELECT data FROM documents WHERE collection = ? AND id = ?");
     this.upsert = this.db.prepare(
@@ -72,6 +86,7 @@ export class FileStore extends DocumentStore {
         "ON CONFLICT (collection, id) DO UPDATE SET data = excluded.data",
     );
     this.remove = this.db.prepare("DELETE FROM documents WHERE collection = ? AND id = ?");
+    this.measureFile();
   }
 
   // ---------------------------------------------------------------------------
@@ -90,10 +105,14 @@ export class FileStore extends DocumentStore {
       // It stays in the file as it is. An empty one in its place would overwrite it.
       throw withCause(`[blazefw] sync: the saved document ${collection}/${id} is damaged`, cause);
     }
-    // One that is too big by itself still opens when it is the only one.
-    if (this.docs.size > 0 && this.total + bytes > this.maxTotal) {
+    // One that is too big by itself still opens when it is the only one. Those
+    // that wait for a full disk don't count: reading has to go on.
+    let open = this.total;
+    for (const [key, { closed }] of this.unsaved) if (closed) open -= this.docs.get(key)!.bytes;
+    if (open > 0 && open + bytes > this.maxTotal) {
       throw new TooLarge(`No room to open ${collection}/${id}: open documents reach maxTotalBytes (${this.maxTotal})`);
     }
+    this.stored.set(this.key(collection, id), row.data.length);
     return { doc, bytes };
   }
 
@@ -105,6 +124,7 @@ export class FileStore extends DocumentStore {
 
   override merge(collection: string, id: string, incoming: Uint8Array): Uint8Array {
     const entry = this.entry(collection, id);
+    this.checkRoom(collection, id, incoming.length);
     const before = Automerge.getHeads(entry.doc).join();
     const bytes = super.merge(collection, id, incoming);
     this.reopen(collection, id);
@@ -133,14 +153,22 @@ export class FileStore extends DocumentStore {
     }
     const unsaved = this.unsaved.get(key);
     if (unsaved) unsaved.closed = true;
-    else super.delete(collection, id);
+    else this.forget(collection, id);
+  }
+
+  private forget(collection: string, id: string): void {
+    this.stored.delete(this.key(collection, id));
+    super.delete(collection, id);
   }
 
   /** Delete it for good. Throws if the file can't be written, and it is then still there. */
   erase(collection: string, id: string): void {
     this.remove.run(collection, id);
     this.unsaved.delete(this.key(collection, id));
-    super.delete(collection, id);
+    this.forget(collection, id);
+    this.measureFile();
+    // Its text is still in SQLite's second file until that is emptied.
+    this.db.exec("PRAGMA wal_checkpoint = TRUNCATE");
   }
 
   override has(collection: string, id: string): boolean {
@@ -159,6 +187,24 @@ export class FileStore extends DocumentStore {
   // ---------------------------------------------------------------------------
   // Writing
   // ---------------------------------------------------------------------------
+
+  private measureFile(): void {
+    const read = (name: string) => Object.values(this.db.prepare(`PRAGMA ${name}`).get()!)[0] as number;
+    this.used = (read("page_count") - read("freelist_count")) * read("page_size");
+  }
+
+  /** Before the change is merged, because it can't be taken out again. */
+  private checkRoom(collection: string, id: string, bytes: number): void {
+    const more = (key: string, length: number) => Math.max(0, length - (this.stored.get(key) ?? 0));
+    const key = this.key(collection, id);
+    const growth = more(key, bytes);
+    if (growth === 0) return;
+    let waiting = 0;
+    for (const [other, unsaved] of this.unsaved) if (other !== key) waiting += more(other, unsaved.bytes.length);
+    if (this.used + waiting + growth > this.maxFile) {
+      throw new TooLarge(`No room for this change to ${collection}/${id}: the file reaches maxFileBytes (${this.maxFile})`);
+    }
+  }
 
   private write(collection: string, id: string, bytes: Uint8Array): void {
     // Only the newest version counts, so a document waits here once at most.
@@ -203,10 +249,12 @@ export class FileStore extends DocumentStore {
       }
     }
 
-    for (const [key, { collection, id, closed }] of saved) {
+    for (const [key, { collection, id, bytes, closed }] of saved) {
       this.unsaved.delete(key);
-      if (closed) super.delete(collection, id);
+      this.stored.set(key, bytes.length);
+      if (closed) this.forget(collection, id);
     }
+    if (saved.length > 0) this.measureFile();
 
     const end = performance.now();
     if (this.unsaved.size > 0) {
@@ -259,7 +307,7 @@ export class FileStore extends DocumentStore {
  * documents in it. Going on without them would show everyone empty pages, so
  * then opening it has to work, or the server doesn't start.
  */
-export function defaultStore(limits: DocumentStoreLimits, report: Report): FileStore | undefined {
+export function defaultStore(limits: FileStoreLimits, report: Report): FileStore | undefined {
   const folder = resolve(DEFAULT_FOLDER);
   const file = join(folder, "sync.db");
   const hasDocuments = () => (statSync(file, { throwIfNoEntry: false })?.size ?? 0) > 0;
@@ -341,6 +389,8 @@ function openFile(file: string | URL): DatabaseSync {
     }
     // FULL: a write counts once the disk has it, and not only the system's cache.
     db.exec("COMMIT; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA journal_size_limit = 16000000");
+    // Text that was replaced or deleted is overwritten, and not only marked as free.
+    db.exec("PRAGMA secure_delete = ON");
     return db;
   } catch (cause) {
     db?.close();

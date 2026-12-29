@@ -88,6 +88,7 @@ Programs that aren't browsers can send any `Origin` or none. Only `before` stops
 | `maxDocumentBytes` | `32_000_000` | one document in memory, with its history. A change past it is rejected |
 | `maxTotalBytes` | `128_000_000` | all open documents together. At this setting the process can grow to about 1 GB. Whoever opens one more is told to try later |
 | `file` | `'sync-data/sync.db'` | where documents are kept, or `false` to keep none, see below |
+| `maxFileBytes` | `1_000_000_000` | what all documents in the file may take. A change that needs more is rejected |
 | `store` | none | your own place for documents instead of a file, see below |
 | `onError` | logs to the console | `(err, collection, id) => void` |
 
@@ -121,7 +122,7 @@ A document is still there after everyone has left, after a restart and after a c
 - **Writes** happen a moment after a change, up to ten times a second, less often when the disk is slow. When the disk is full, changes stay in memory, `onError` hears of it, and the server goes on trying.
 - **To stop**, call `await server.close()`. It writes what is left, and rejects if it can't.
 - **To copy the file**, stop the server first. While it runs, and after a crash, `sync.db-wal` belongs to it: keep the two together.
-- **Nothing limits the size of the file.** `before` decides which documents there can be, so don't let strangers pick any `id`.
+- **The file has a limit**, `maxFileBytes`, 1 GB unless you change it. At the limit every document can still be read and deleted, but a change that needs more room is rejected: the page goes back to the last saved text, `onRollback` names the fields, and `onError` on the server says why. Set it below what your disk has. Every person who may make documents can use it up, so let `before` decide which documents there can be.
 
 ### When the file can't be used
 
@@ -148,7 +149,9 @@ const [doc, update, status, saved] = useSync('notes', id);
 await server.deleteDocument('notes', id);
 ```
 
-This deletes the document for good. Pages that have it open are disconnected, and `useSync` stops with `status` `'refused'`. A page that was offline at that moment still has its copy and sends it when it is back, so have `before` refuse documents that shouldn't come back.
+What people type stays on your disk until you delete it, also when nobody opens it again. There is no expiry. So call this when someone deletes a document or closes their account. To delete everything, stop the server and delete the file, with its `-wal` file if there is one.
+
+`deleteDocument` removes the document for good, and overwrites its text in the file. Copies you made of the file still have it. Pages that have it open are disconnected, and `useSync` stops with `status` `'refused'`. A page that was offline at that moment still has its copy and sends it when it is back, so have `before` refuse documents that shouldn't come back.
 
 ### Long documents
 
@@ -203,7 +206,7 @@ A client that reads slowly gets the latest document and not every one in between
 
 ## Coming from 0.2
 
-- **Documents are kept now.** 0.2 forgot each one when its last page closed. 0.3 writes them to `sync-data/sync.db` where the server runs. `file: false` keeps what 0.2 did. If what people write shouldn't be kept, set that before you upgrade.
+- **Documents are kept now.** 0.2 forgot each one when its last page closed. 0.3 writes them to `sync-data/sync.db` where the server runs. `file: false` keeps what 0.2 did. If what people write shouldn't be kept, set that before you upgrade. Otherwise it stays on disk until you delete it.
 - **Who may make documents matters more.** Each one a person may write takes space on your disk from then on.
 - **Two servers started from the same folder** need two files, or `file: false`.
 - A server with its own `store` changes nothing.

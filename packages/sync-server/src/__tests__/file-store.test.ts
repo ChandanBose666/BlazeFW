@@ -215,6 +215,77 @@ describe("FileStore", () => {
     expect(read(store.getBytes("notes", "a"))).toEqual({ text: "a".repeat(60_000) });
   });
 
+  it("rejects what would make the file too big, and everything in it stays readable", async () => {
+    const noise = (n: number) => Array.from({ length: n / 10 }, () => Math.random().toString(36).slice(2, 12).padEnd(10, "x")).join("");
+    const store = start(file, { maxFileBytes: 400_000 });
+    const texts: Record<string, string> = {};
+    let refused = 0;
+    for (let i = 0; i < 60; i++) {
+      const text = noise(20_000);
+      try {
+        store.merge("notes", `${i}`, doc({ text }));
+        texts[i] = text;
+      } catch (cause) {
+        expect((cause as Error).message).toMatch(/maxFileBytes \(400000\)/);
+        refused++;
+      }
+      store.delete("notes", `${i}`);
+      if (i % 7 === 0) await allSaved(store);
+    }
+    await allSaved(store);
+    expect(refused).toBeGreaterThan(20);
+    expect(Object.keys(texts).length).toBeGreaterThan(15);
+    expect(store.size).toBe(0);
+    for (const [id, text] of Object.entries(texts)) {
+      expect(read(store.getBytes("notes", id))).toEqual({ text });
+      store.delete("notes", id);
+    }
+    // Sending what is there already is no change, and deleting makes room.
+    store.merge("notes", "0", store.getBytes("notes", "0"));
+    expect(() => store.merge("notes", "new", doc({ text: noise(30_000) }))).toThrow(/maxFileBytes/);
+    for (const id of ["0", "1", "2"]) store.erase("notes", id);
+    store.merge("notes", "new", doc({ text: noise(30_000) }));
+    await allSaved(store);
+    store.close();
+    expect(statSync(file).size).toBeLessThan(450_000);
+  });
+
+  it("goes on opening documents when unsaved ones fill the memory", async () => {
+    const field = (letter: string) => Automerge.save(Automerge.from({ text: new Automerge.ImmutableString(letter.repeat(50_000)) }));
+    let store = start();
+    store.merge("notes", "old", field("x"));
+    store.close();
+    store = start(file, { maxTotalBytes: 200_000 });
+    inside(store).exec("PRAGMA query_only = 1"); // as good as a full disk
+    let kept = 0;
+    for (let i = 0; i < 10; i++) {
+      try {
+        store.merge("notes", `${i}`, field(String(i)));
+        kept++;
+      } catch (cause) {
+        expect((cause as Error).message).toMatch(/maxTotalBytes/);
+      }
+      store.delete("notes", `${i}`);
+    }
+    expect(kept).toBe(3);
+    expect(String(read(store.getBytes("notes", "old")).text)).toBe("x".repeat(50_000));
+    inside(store).exec("PRAGMA query_only = 0");
+  });
+
+  it("leaves nothing of a deleted or replaced text in the file", async () => {
+    const store = start();
+    const inFiles = (text: string) => readdirSync(folder).some((name) => readFileSync(join(folder, name)).includes(text));
+    const page = Automerge.from<Record<string, unknown>>({ t: new Automerge.ImmutableString("SECRET-ONE") });
+    store.merge("notes", "1", Automerge.save(page));
+    for (let i = 0; i < 30; i++) store.merge("notes", `other ${i}`, doc({ a: "kept ".repeat(40) }));
+    await allSaved(store);
+    expect(inFiles("SECRET-ONE")).toBe(true);
+    store.erase("notes", "1");
+    if (process.platform !== "win32") expect(inFiles("SECRET-ONE")).toBe(false);
+    store.close();
+    expect(inFiles("SECRET-ONE")).toBe(false);
+  });
+
   it("erases for good", async () => {
     const store = start();
     store.merge("notes", "1", doc({ a: "1" }));

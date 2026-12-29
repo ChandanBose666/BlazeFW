@@ -8,6 +8,7 @@
 
 import { describe, it, expect, beforeEach, afterEach } from "@jest/globals";
 import * as Automerge from "@automerge/automerge";
+import type { AddressInfo } from "node:net";
 import { BlazeSyncServer, REJECTION_FRAME } from "../sync-server.js";
 
 // Node.js 22+ ships a native WHATWG-compatible WebSocket global.
@@ -16,10 +17,6 @@ const NativeWS = globalThis.WebSocket as typeof WebSocket;
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-function randomPort(): number {
-  return 41000 + Math.floor(Math.random() * 8000);
-}
 
 function connect(url: string): Promise<WebSocket> {
   return new Promise((resolve, reject) => {
@@ -74,10 +71,10 @@ describe("BlazeSyncServer", () => {
   let baseUrl: string;
 
   beforeEach(async () => {
-    port = randomPort();
-    baseUrl = `ws://127.0.0.1:${port}`;
-    server = new BlazeSyncServer({ port, public: true, file: false, onError: () => {} });
+    server = new BlazeSyncServer({ port: 0, public: true, file: false, onError: () => {} });
     await server.ready;
+    port = (server as unknown as { wss: { address(): AddressInfo } }).wss.address().port;
+    baseUrl = `ws://127.0.0.1:${port}`;
   });
 
   afterEach(async () => {

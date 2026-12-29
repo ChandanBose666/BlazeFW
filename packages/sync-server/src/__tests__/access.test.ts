@@ -18,9 +18,9 @@ afterEach(async () => {
 
 let port = 0;
 async function start(options: Options): Promise<BlazeSyncServer> {
-  port = 41000 + Math.floor(Math.random() * 8000);
-  server = new BlazeSyncServer({ port, host: "127.0.0.1", file: false, onError: (e) => errors.push(e.message), ...options } as BlazeSyncServerOptions);
+  server = new BlazeSyncServer({ port: 0, host: "127.0.0.1", file: false, onError: (e) => errors.push(e.message), ...options } as BlazeSyncServerOptions);
   await server.ready;
+  port = (server as unknown as { wss: { address(): AddressInfo } }).wss.address().port;
   return server;
 }
 

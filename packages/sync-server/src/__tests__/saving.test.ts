@@ -18,9 +18,8 @@ let port = 0;
 const errors: string[] = [];
 
 async function start(options: object = {}): Promise<BlazeSyncServer> {
-  port = 41000 + Math.floor(Math.random() * 8000);
   server = new BlazeSyncServer({
-    port,
+    port: 0,
     host: "127.0.0.1",
     file,
     public: true,
@@ -28,6 +27,7 @@ async function start(options: object = {}): Promise<BlazeSyncServer> {
     ...options,
   } as BlazeSyncServerOptions);
   await server.ready;
+  port = (server as unknown as { wss: { address(): AddressInfo } }).wss.address().port;
   return server;
 }
 
@@ -192,6 +192,17 @@ describe("a server with a file", () => {
     expect((await new Page("notes/b").joined()).doc.text).toBe("b".repeat(60_000));
   });
 
+  it("takes a change back when the file is full, and people can still read", async () => {
+    await start({ maxFileBytes: 60_000 });
+    const page = await new Page("notes/1?saved").joined();
+    page.write("small");
+    await allSaved(1, page);
+    page.write(Array.from({ length: 9000 }, () => Math.random().toString(36).slice(2)).join(""));
+    await until(() => page.order.includes("rejected"));
+    expect(errors.at(-1)).toMatch(/maxFileBytes/);
+    expect((await new Page("notes/1").joined()).doc.text).toBe("small");
+  });
+
   it("deletes a document for good, and lets go of the pages that have it open", async () => {
     await start();
     const page = await new Page("notes/1?saved").joined();
@@ -215,7 +226,7 @@ describe("a server with a file", () => {
     await start({ file: false });
     const second = new BlazeSyncServer({ port, host: "127.0.0.1", file, public: true });
     await expect(second.ready).rejects.toThrow(/EADDRINUSE/);
-    const third = new BlazeSyncServer({ port: port + 1, host: "127.0.0.1", file, public: true });
+    const third = new BlazeSyncServer({ port: 0, host: "127.0.0.1", file, public: true });
     await third.ready;
     await third.close();
   });

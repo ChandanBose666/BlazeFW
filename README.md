@@ -485,9 +485,12 @@ value of the hook: `const [board, update, status, saved] = useSync(...)`. The re
 In one SQLite file, `sync-data/sync.db` where the sync server was started. So they are
 there after everyone has left and after a restart. `file: '/path/sync.db'` puts them
 elsewhere, and `file: false` keeps none. The page knows when what it wrote is in the
-file: that is `saved`. Two things to know:
+file: that is `saved`. Three things to know:
 
 - **Many hosts start each deploy with a fresh disk.** There, `file` has to be on a volume.
+- **What people type stays on disk until you delete it**, with
+  `server.deleteDocument(collection, id)`. The file takes up to 1 GB, or `maxFileBytes`.
+  After that, changes that need more room are rejected.
 - **It needs Node 22.13 or newer.** On an older one the server runs, keeps nothing, and
   says so when it starts.
 
@@ -1022,7 +1025,7 @@ cd packages/crdt      && cargo test   # CRDT WASM bridge            (12 tests)
 cd packages/web       && pnpm test    # Web renderer                (37 tests)
 cd packages/email     && pnpm test    # Email renderer              (52 tests)
 cd packages/core      && pnpm test    # useSync hook + loader       (45 tests)
-cd packages/sync-server && pnpm test  # WebSocket sync server       (90 tests)
+cd packages/sync-server && pnpm test  # WebSocket sync server       (98 tests)
 cd packages/sidecar   && pnpm test    # Sidecar Worker              (49 tests)
 cd packages/inspector && pnpm test    # BlazeFW Inspector           (59 tests)
 cd packages/snapshot  && pnpm test    # Snapshot Boundary           (39 tests)
