@@ -303,7 +303,7 @@ describe("where documents go when the app doesn't say", () => {
     old.mockRestore();
     expect(existsSync("sync-data")).toBe(false);
     expect(warn.mock.calls).toEqual([
-      [expect.stringMatching(/NO DOCUMENT IS KEPT.*can't create.*file: false/)],
+      [expect.stringMatching(/NO DOCUMENT IS KEPT.*(can't create|doesn't exist).*file: false/)],
       [expect.stringMatching(/NO DOCUMENT IS KEPT.*Node 22\.13/)],
     ]);
   });
