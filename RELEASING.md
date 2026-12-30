@@ -17,9 +17,8 @@ How to publish the `@blazefw/*` packages (and `create-blazefw`) to npm.
 
 | Package | npm now | this release | why it changed |
 |---|---|---|---|
-| `@blazefw/compiler` | 0.3.0 | **0.4.0** | stops at a `fetch` that doesn't say where it runs |
-| `@blazefw/vite-plugin` | 0.3.1 | **0.4.0** | finds such calls in other files and in packages |
-| `create-blazefw` | 0.2.4 | **0.2.5** | the starter asks for the new versions |
+| `@blazefw/vite-plugin` | 0.4.0 | **0.4.1** | names the file in Vite 8's build errors, and keeps Vite 8's longer list of files that dev doesn't serve |
+| `create-blazefw` | 0.2.5 | **0.2.6** | new projects get Vite 8 instead of 5 |
 
 Publish them in this order: the starter asks for the new versions of the others, and
 `pnpm -r publish` would put it first.
@@ -93,16 +92,15 @@ pnpm dev
 Once for each package in the table:
 
 ```bash
-npm dist-tag add "@blazefw/compiler@0.4.0" latest
-npm dist-tag add "@blazefw/vite-plugin@0.4.0" latest
-npm dist-tag add create-blazefw@0.2.5 latest
+npm dist-tag add "@blazefw/vite-plugin@0.4.1" latest
+npm dist-tag add create-blazefw@0.2.6 latest
 ```
 
 ### 6. Tag
 
 ```bash
-git tag -a v0.4.0 -m "Release compiler 0.4.0, vite-plugin 0.4.0, create-blazefw 0.2.5"
-git push origin v0.4.0
+git tag -a v0.4.1 -m "Release vite-plugin 0.4.1, create-blazefw 0.2.6"
+git push origin v0.4.1
 ```
 
 ### 7. Move the demo to it

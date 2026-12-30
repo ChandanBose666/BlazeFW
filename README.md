@@ -1012,7 +1012,7 @@ BlazeFW/
 
 ## Prerequisites
 
-- [Node.js](https://nodejs.org) 20+
+- [Node.js](https://nodejs.org) 20.19+, or 22.12+ (what Vite 8 needs)
 - [pnpm](https://pnpm.io) — `npm install -g pnpm`
 - [Rust](https://rustup.rs) — required for the fastest builds (optional — a WASM fallback runs without it)
 
