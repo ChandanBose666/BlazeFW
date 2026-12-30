@@ -135,7 +135,10 @@ export function serverNotes(root: string, endpoints: readonly Endpoint[]): strin
   ];
 }
 
-/** `tuple` and `ref`, which @blazefw/server reads from 0.3.0 on. An older one would refuse honest calls. */
+/**
+ * `tuple` and `ref`, which @blazefw/server reads from 0.3.0 on. An older one
+ * would refuse honest calls. `ref` is common: any named type used twice.
+ */
 function isNewCheck(check: Check | undefined): boolean {
   if (typeof check !== "object") return false;
   if ("tuple" in check || "ref" in check) return true;
@@ -161,8 +164,8 @@ export function serverEntry(
   if (serverVersion && isBefore03(serverVersion) && tooNew.length > 0) {
     return {
       error:
-        `@blazefw/server ${serverVersion} can't check the arguments of ${tooNew.join(", ")}: lists of a fixed ` +
-        `shape and types that contain themselves need 0.3.0 or newer. Raise @blazefw/server in your package.json.`,
+        `@blazefw/server ${serverVersion} can't check the arguments of ${tooNew.join(", ")}: types that are ` +
+        `used more than once and lists of a fixed shape need 0.3.0 or newer. Raise @blazefw/server in your package.json.`,
     };
   }
   const changed = changedSince(list, config.root);

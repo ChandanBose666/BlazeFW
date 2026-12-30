@@ -723,6 +723,20 @@ fn models_that_link_to_each_other_are_read_once() {
     assert_eq!(p[0].defs.len(), 30);
     assert_eq!(p[0].defs["M7"]["object"]["r1"], json!({ "union": [{ "array": { "ref": "M8" } }, "undefined"] }));
 
+    // A long chain of models is still read to its end.
+    let chain: String = (0..100).map(|i| format!("interface C{i} {{ id: string; next?: C{}; again?: C{} }}
+", i + 1, i + 1)).collect();
+    let p = params(&format!("{chain}interface C100 {{ end: true }}
+export async function f(a: C0)"));
+    assert!(p[0].unchecked.is_empty(), "{:?}", p[0].unchecked);
+    assert_eq!(p[0].defs["C99"]["object"]["next"], json!({ "union": [{ "object": { "end": { "literal": true } } }, "undefined"] }));
+    // And one that is too long ends in a name on the list, not in a crash.
+    let chain: String = (0..400).map(|i| format!("interface D{i} {{ id: string; next?: D{}; again?: D{} }}
+", i + 1, i + 1)).collect();
+    let p = params(&format!("{chain}interface D400 {{ end: true }}
+export async function f(a: D0)"));
+    assert_eq!(p[0].unchecked.len(), 1, "{:?}", p[0].unchecked);
+
     // What takes a type apart has to look through a name that is used twice.
     let p = params(
         r#"
@@ -794,6 +808,8 @@ interface Empty {}
 type Box<T = {}> = { value: T };
 enum Flags { A = 1, B = 2, C = 1 << 2 }
 enum Mixed { On = 'on', Count = 3 }
+enum Base { A = 'a' }
+enum Worked { X = Base.A, Y = 'a' + 'b' }
 class Account { id = ''; secret = '' }
 interface Account { name: string }
 type Item = { mine: true };
@@ -801,7 +817,7 @@ export async function f<Item, Other>(
     a: { user: { id: string }; tags: { a: string }[] } & { user: { name: string }; tags: { b: number }[] },
     b: {}, c: Empty, d: Box, e: Flags, g: Mixed, h: Account, i: Item, j: Other[],
     k: Record<'a' | 'b', number>, l: Record<string, number>, m: Record<Mixed, number>, n: `id-${string}`,
-    o: { a: string } & { a: number }, q: Partial<Record<'x', string>>)"#,
+    o: { a: string } & { a: number }, q: Partial<Record<'x', string>>, r: Worked)"#,
     );
     let checks: Vec<_> = p.iter().map(|p| p.check.clone()).collect();
     assert_eq!(checks, [
@@ -823,13 +839,14 @@ export async function f<Item, Other>(
         json!("string"),
         json!({ "object": { "a": "any" } }),
         json!({ "object": { "x": { "union": ["string", "undefined"] } } }),
+        json!("any"),
     ]);
     let unchecked: Vec<_> = p.iter().map(|p| p.unchecked.join(",")).collect();
     assert_eq!(unchecked, [
         "", "{}", "Empty", "{}", "", "", "Account", "Item", "Other", "", "",
         "Record with keys the compiler can't list (any key passes)",
         "a template literal type (any text passes)",
-        "a type made with &", "",
+        "a type made with &", "", "Worked",
     ]);
 }
 

@@ -26,8 +26,12 @@ use swc_core::ecma::ast::*;
 use super::classifier::export_name;
 use crate::secret_scanner::str_value;
 
-/// Generic types inside generic types end here, and are listed.
-const MAX_DEPTH: usize = 32;
+/// Generic types inside generic types end here, and are listed: `Grow<T[]>`
+/// inside `Grow<T>` would go on for ever.
+const MAX_GENERIC_DEPTH: usize = 32;
+/// Named types inside named types. Far more than models have, and few enough
+/// for the stack of a WASM build.
+const MAX_DEPTH: usize = 150;
 /// A named type whose check is this short is written out again, not referred to.
 const INLINE: usize = 80;
 
@@ -543,7 +547,8 @@ impl Reader<'_, '_> {
             let short = check.to_string().len() <= INLINE;
             return if short { check.clone() } else { self.refer(&key, name) };
         }
-        if self.open.len() >= MAX_DEPTH {
+        let generic = self.open.iter().filter(|open| !open.ends_with(":[]")).count();
+        if self.open.len() >= MAX_DEPTH || generic >= MAX_GENERIC_DEPTH {
             return self.unknown(name);
         }
         self.open.push(key.clone());
@@ -747,10 +752,12 @@ impl Reader<'_, '_> {
         for m in &e.members {
             let option = match m.init.as_deref() {
                 Some(Expr::Lit(Lit::Str(s))) => json!({ "literal": str_value(s) }),
-                Some(Expr::Tpl(_)) => return self.unknown(e.id.sym.as_ref()),
                 // A number, counted or worked out. Any number fits a number enum:
                 // `Flags.A | Flags.B` is none of its members.
-                _ => json!("number"),
+                None | Some(Expr::Lit(Lit::Num(_)) | Expr::Unary(_)) => json!("number"),
+                Some(Expr::Bin(b)) if b.op != BinaryOp::Add => json!("number"),
+                // `Other.A`, `'a' + 'b'`: a text or a number, and only TypeScript knows.
+                Some(_) => return self.unknown(e.id.sym.as_ref()),
             };
             if !options.contains(&option) {
                 options.push(option);

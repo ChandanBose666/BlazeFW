@@ -12,7 +12,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { build, createLogger, createServer, resolveConfig } from "vite";
 import { blazefw } from "../dist/index.js";
 import { SERVER_MODULES, isServerModule } from "../dist/server-modules.js";
-import { manifestAbove } from "../dist/type-files.js";
+import { manifestAbove, typesFileOf } from "../dist/type-files.js";
 
 const dirs = [];
 let server;
@@ -903,6 +903,8 @@ import type { Broken } from "broken";`,
   } finally {
     await dev.close();
   }
+  // Vite's watcher names files with forward slashes, on Windows too.
+  assert.equal(typesFileOf("./lib/sub", join(config.root, "node_modules/only-types/main.d.ts"), undefined), `${config.root.replaceAll("\\", "/")}/node_modules/only-types/lib/sub.d.ts`);
   // A package.json that isn't JSON is no reason to stop either.
   assert.equal(manifestAbove(join(config.root, "node_modules/broken/index.d.ts"))?.name, "served");
 });
