@@ -31,11 +31,11 @@ importers:
         version: 18.3.1(react@18.3.1)
     devDependencies:
       '@blazefw/compiler':
-        specifier: npm:@blazefw/compiler@0.3.0
-        version: 0.3.0
+        specifier: npm:@blazefw/compiler@0.4.0
+        version: 0.4.0
       '@blazefw/vite-plugin':
-        specifier: npm:@blazefw/vite-plugin@0.3.0
-        version: 0.3.0
+        specifier: npm:@blazefw/vite-plugin@0.4.0
+        version: 0.4.0
       '@types/node':
         specifier: ^22.0.0
         version: 22.19.15
@@ -584,14 +584,14 @@ packages:
   '@bcoe/v8-coverage@0.2.3':
     resolution: {integrity: sha512-0hYQ8SB4Db5zvZB4axdMHGwEaQjkZzFjQiN9LVYvIFB2nSUHW9tYpxWriPrWDASIxiaXax83REcLxuSdnGPZtw==}
 
-  '@blazefw/compiler@0.3.0':
-    resolution: {integrity: sha512-1jJw5PZdwLVsL+rob1SvuWbbngrKBamq4HAV/1iLnhhXfHc6xkJUG7/mIjjgQNMTst9vDwrm9jGE2NWVqE2KPQ==}
+  '@blazefw/compiler@0.4.0':
+    resolution: {integrity: sha512-3l1yfVn0pz8o8RyD5Aswf5aojs5TljJ+rUA8oB42aFpPA0u0F3jXIhA/1ixzdw4WJUQy/c2PyVELjNacOuNbJA==}
 
   '@blazefw/server@0.2.1':
     resolution: {integrity: sha512-NNw0l0VuHAF4m8nSlcjshILgdVAJccqpXk2Mv2fBduiT5o6jG7M68qXYk2eEyKelUmFru3WDZwMoRG8oQVEXow==}
 
-  '@blazefw/vite-plugin@0.3.0':
-    resolution: {integrity: sha512-CtKXUH3zCpNADkdPACNFyjsTUUyABz+XycAEcs6KuurkA0hPpEcWvLbwC0cVpiZte35edC5EJaieT4h8R5FksQ==}
+  '@blazefw/vite-plugin@0.4.0':
+    resolution: {integrity: sha512-3pBP58ufTA2YL9N4tW3OVvXfyvrtR8pP1eyWonjWaVAZeDj7A/Y4TLQzHvdBmExS725BUE6ci3wvhe78IOomPw==}
 
   '@clack/core@0.4.1':
     resolution: {integrity: sha512-Pxhij4UXg8KSr7rPek6Zowm+5M22rbd2g1nfojHJkxp5YkFqiZ2+YLEM/XGVIzvGOcM0nqjIFxrpDwWRZYWYjA==}
@@ -3986,16 +3986,16 @@ snapshots:
 
   '@bcoe/v8-coverage@0.2.3': {}
 
-  '@blazefw/compiler@0.3.0': {}
+  '@blazefw/compiler@0.4.0': {}
 
   '@blazefw/server@0.2.1':
     dependencies:
       '@hono/node-server': 2.0.4(hono@4.12.25)
       hono: 4.12.25
 
-  '@blazefw/vite-plugin@0.3.0':
+  '@blazefw/vite-plugin@0.4.0':
     dependencies:
-      '@blazefw/compiler': 0.3.0
+      '@blazefw/compiler': 0.4.0
       '@blazefw/server': 0.2.1
 
   '@clack/core@0.4.1':
