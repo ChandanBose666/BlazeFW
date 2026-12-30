@@ -1,6 +1,8 @@
 # Rust
 target/
 Cargo.lock
+# The compiler is a program we ship: everyone builds it from the same crates.
+!packages/compiler/Cargo.lock
 *.pdb
 
 # Node
