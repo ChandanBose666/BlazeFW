@@ -45,7 +45,7 @@ blazefw({
   // The plugin works out which packages only run on a server. Correct it here.
   packages: {
     server: ['acme-db'],       // keep this one out of the browser too
-    browser: ['some-package'], // this one is fine in the browser
+    browser: ['some-package'], // fine in the browser: not server code, or an API client meant for pages
   },
 })
 ```
@@ -103,6 +103,8 @@ export function UserCard({ userId }) {
 ## Following imports
 
 The compiler sees one file. For `import { db } from './db'` the plugin (`src/server-graph.ts`) reads `./db` and what that imports, and passes the compiler the names that lead to server code. A package counts as server code when it is on the list in `src/server-modules.ts`, or when its browser build still loads a builtin with no browser equivalent (`net`, `fs`, `tls`, ...).
+
+In the same way it finds functions that call out with `fetch`, in your own files or in a package such as `axios`. A `.blazefw` function that calls another site and doesn't show which side it is for stops the build: read the key from `process.env`, or write `window.fetch`. Calls to your own address pass. The repository README has the details.
 
 An ordinary file is never split. If the browser needs part of a file that also uses a server package or reads `process.env`, the build stops and names the file. A secret typed into a file that shows no sign of being server code is not caught, unless the file is called `*.server.ts`; the repository README lists what is and isn't covered.
 

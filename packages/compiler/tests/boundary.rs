@@ -2,7 +2,7 @@
 //! plausibly write; the assertions are about the bundle text, because that is
 //! what a visitor can read.
 
-use compiler::slicer::{analyze, ServerImport, SliceResult, Transformer};
+use compiler::slicer::{analyze, Outside, ServerImport, SliceResult, Transformer};
 
 fn slice(source: &str) -> SliceResult {
     Transformer::transform(source).expect("transform should succeed")
@@ -312,6 +312,7 @@ fn known(source: &str, names: Option<&[&str]>) -> ServerImport {
         names: names.map(|n| n.iter().map(|s| s.to_string()).collect()),
         browser: false,
         calls: false,
+        outside: None,
     }
 }
 
@@ -373,7 +374,7 @@ fn a_bare_import_of_a_server_file_is_dropped() {
 
 #[test]
 fn a_package_marked_for_the_browser_is_left_alone() {
-    let hint = ServerImport { source: "stripe".into(), names: None, browser: true, calls: false };
+    let hint = ServerImport { browser: true, ..known("stripe", None) };
     let src = "import S from 'stripe';\nexport function a() { return new S('pk'); }";
     let r = Transformer::transform_with(src, &[hint]).unwrap();
     assert!(r.client_js.contains("stripe"));
@@ -724,7 +725,7 @@ fn exported_functions_that_go_to_the_browser_whole_are_listed() {
     let r = slice(
         r#"
 const KEY = 'abc';
-export async function refund(id: number) { return fetch('https://pay.test/' + id, { headers: { authorization: KEY } }); }
+export async function discount(code: string) { return code === KEY; }
 export const list = async () => fetch('/x');
 export async function onServer() { return process.env.X; }
 export async function plainlyBrowser() { return window.name; }
@@ -733,9 +734,220 @@ async function hidden() { return KEY; }
 export function Page() { return <button onClick={() => hidden()}>x</button>; }
 "#,
     );
-    assert_eq!(r.browser_functions, ["refund", "list"]);
+    assert_eq!(r.browser_functions, ["discount", "list"]);
     let r = slice("export async function f(a: string): Promise<string>;\nexport async function f(a: any) { return process.env.X + a; }\nexport async function g(a: string): Promise<string>;\nexport async function g(a: any) { return a; }");
     assert_eq!(r.browser_functions, ["g"]);
+}
+
+// --- code that calls out ---------------------------------------------------
+
+fn outside(source: &str, names: Option<&[&str]>, outside: Outside) -> ServerImport {
+    ServerImport { outside: Some(outside), ..known(source, names) }
+}
+
+/// Next to `./pay` (a `fetch` with a key), `./http` (passes on what it is given)
+/// and the package `openai`.
+fn calls_out(source: &str) -> Result<SliceResult, String> {
+    let hints = [
+        outside("./pay", Some(&["pay"]), Outside::Fetch),
+        outside("./http", Some(&["getJson"]), Outside::Given),
+        outside("./routes", Some(&["API", "routes", "userUrl"]), Outside::Address),
+        outside("openai", None, Outside::Package { package: "openai".into() }),
+    ];
+    Transformer::transform_with(source, &hints).map_err(|e| e.to_string())
+}
+
+#[test]
+fn a_fetch_that_doesnt_say_where_it_runs_stops_the_build() {
+    let key = "const KEY = 'live_abc123';\n";
+    for src in [
+        "export async function a(n: number) { return fetch('https://pay.test/' + n, { headers: { authorization: KEY } }); }",
+        // A webhook's address is the key, so no address elsewhere is let through.
+        "export async function a() { return fetch('https://hooks.test/services/T0/B0/x', { method: 'POST' }); }",
+        "export const a = () => fetch('https://x.test').then((r) => r.json());",
+        "export default async () => fetch('https://x.test');",
+        "async function a() { return fetch('https://x.test'); }\nexport { a };",
+        "async function a() { return fetch('https://x.test'); }\nexport function P() { return <p onClick={() => a()}>x</p>; }",
+        "export const api = { a: async () => fetch('https://x.test') };",
+        "export class Api { async a() { return fetch('https://x.test'); } }",
+        "const cache = (f: any) => f;\nexport const a = cache(async () => fetch('https://x.test'));",
+        "export async function a() { return globalThis.fetch('https://x.test'); }",
+        "export async function a() { return (globalThis as any)['fe' + 'tch']('https://x.test'); }",
+        "const { fetch: f } = globalThis;\nexport async function a() { return f('https://x.test'); }",
+        "export async function a() { const f = fetch; return f('https://x.test'); }",
+        "export async function a() { return fetch.call(null, 'https://x.test'); }",
+        "export async function a() { return fetch?.('https://x.test'); }",
+        "export function a() { return new WebSocket('wss://x.test?token=1'); }",
+        "export async function a() { return fetch('//x.test/abc'); }",
+        "export async function a() { return fetch('/\\\\x.test/abc'); }",
+        "export async function a() { return fetch(import.meta.env.VITE_URL + '/x'); }",
+        // The address is given, the key isn't.
+        "export async function a(url: string) { return fetch(url, { headers: { authorization: KEY } }); }",
+        "export async function a(url: string) { return fetch(url, { headers: { authorization: 'ab' + 'cd' } }); }",
+        "const get = (url: string, o?: any) => fetch(url, o);\nexport async function a() { return get('https://x.test'); }",
+        "const get = (url: string, o?: any) => fetch(url, o);\nexport async function a() { return get('/x', { headers: { authorization: KEY } }); }",
+        // The site's own address, with a key for the proxy behind it.
+        "export async function a() { return fetch('/pay', { headers: { Authorization: `Bearer ${KEY}` } }); }",
+        "const init = { headers: { 'x-api-key': 'abcdef123456' } };\nexport async function a() { return fetch('/pay', init); }",
+        "export async function a() { const k = 'abc123def'; return fetch('/pay', { headers: { authorization: k } }); }",
+        "export async function a() { return fetch('/pay?api_key=abc'); }",
+        // Through other files.
+        "import { pay } from './pay';\nexport async function a() { return pay(1); }",
+        "import * as p from './pay';\nexport async function a() { return p.pay(1); }",
+        "export async function a() { const { pay } = await import('./pay'); return pay(1); }",
+        "import { getJson } from './http';\nexport async function a() { return getJson('https://x.test'); }",
+        "export { pay as a } from './pay';",
+        "export * from './pay';",
+        "import { pay } from './pay';\nexport { pay };",
+        "import { pay } from './pay';\nexport default pay;",
+        // Functions that call each other, from any of them.
+        "const call = async (p: string): Promise<any> => { const r = await fetch('https://x.test' + p, { headers: { authorization: KEY } }); if (r.status === 401) { await login(); return call(p); } return r; };\nconst login = () => call('/login');\nexport const signIn = async () => login();",
+        "export async function a() { const get = (u: string) => fetch(u); return get('https://x.test'); }",
+        "const urls = ['https://x.test/abc'];\nexport async function a() { for (const u of urls) await fetch(u); }",
+        "export async function a(url: string) { return fetch(url + '?key=' + KEY); }",
+        "enum Keys { Pay = 'live_abc123' }\nexport async function a(url: string) { return fetch(url, { headers: { authorization: Keys.Pay } }); }",
+        "const headers = new Headers();\nheaders.set('Authorization', KEY);\nexport async function a(url: string) { return fetch(url, { headers }); }",
+        "import { getJson } from './http';\nimport { KEY as K } from './keys';\nexport async function a() { return getJson('/x', { headers: { 'X-Internal': K } }); }",
+        "export async function a(c: any) { c.useVersion('2'); return fetch('https://x.test'); }",
+        // Filled later.
+        "const api: any = {};\napi.a = async () => fetch('https://x.test');\nexport { api };",
+        "let cfg = { base: '' };\nexport function configure(c: any) { cfg = c; }\nexport const a = (p: string) => fetch(cfg.base + p);",
+        "let k = '';\nk = 'live_abc123';\nexport async function a() { return fetch('/pay', { headers: { authorization: k } }); }",
+        "const urls = ['https://x.test/abc'];\nexport async function a() { return Promise.all(urls.map(fetch)); }",
+    ] {
+        let e = calls_out(&format!("{key}{src}")).err().unwrap_or_else(|| panic!("built: {src}"));
+        assert!(e.contains("works in the browser and on the server"), "{src}\n{e}");
+        assert!(e.contains("process.env") && e.contains("For the browser: "), "{src}\n{e}");
+    }
+}
+
+#[test]
+fn a_fetch_that_can_hold_no_key_or_says_where_it_runs_is_left_alone() {
+    for src in [
+        "export async function a() { return (await fetch('/api/me')).json(); }",
+        "export async function a(id: number) { return fetch(`/api/v2/users/${id}`); }",
+        "export async function a() { return fetch('data/list.json'); }",
+        "const BASE = '/api';\nexport async function a(id: number) { return fetch(`${BASE}/users/${id}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id }) }); }",
+        "export async function a(token: string) { return fetch('/api/me', { headers: { Authorization: `Bearer ${token}` } }); }",
+        "export async function login(email: string, password: string) { return fetch('/api/login', { method: 'POST', credentials: 'include', body: JSON.stringify({ email, password: password }) }); }",
+        "export const fetcher = (url: string) => fetch(url).then((r) => r.json());",
+        "export async function get(url: string, init?: RequestInit) { const r = await fetch(url, init); if (!r.ok) throw new Error('Request failed: ' + r.status); return r.json(); }",
+        "const api = (path: string) => fetch('/api/' + path);\nexport async function a() { return api('users'); }",
+        "import { getJson } from './http';\nexport async function a() { return getJson('/api/me'); }",
+        "import { getToken } from './auth';\nexport async function me() { return (await fetch('/api/me', { headers: { Authorization: `Bearer ${getToken()}` } })).json(); }",
+        "import { ApiError, schema } from './errors';\nconst JSON_HEADERS = { 'Content-Type': 'application/json' };\nexport async function login(email: string, password: string) { const r = await fetch('/api/login', { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ email, password }) }); if (!r.ok) throw new ApiError(`HTTP ${r.status} for login2024`); return schema.parse(await r.json()); }",
+        "import { log } from './log';\nexport async function upload(file: File) { const { url } = await (await fetch('/api/upload-url')).json(); log('uploading-v2024a'); await fetch(url, { method: 'PUT', body: file }); }",
+        "import { SIZE } from './c';\nexport async function a() { const url = `/api/items?size=${SIZE}`; return fetch(url); }",
+        "export async function a(q: string) { const params = new URLSearchParams({ q, per: '1000' }); return fetch('/api/items?' + params); }",
+        "export async function a(lang: string) { return fetch(`${import.meta.env.BASE_URL}locales/${lang}.json`); }",
+        "export async function a() { return fetch(new URL('./data.json', import.meta.url)); }",
+        "export async function a(code: string, password: string) { return fetch('/api/oauth2/2fa', { method: 'POST', body: JSON.stringify({ code, password: password, max_tokens: 1000 }) }); }",
+        "const routes = { me: '/api/me' };\nconst userUrl = (id: number) => `/api/users/${id}`;\nexport async function a() { return [await fetch(routes.me), await fetch(userUrl(1))]; }",
+        "import { API, routes, userUrl } from './routes';\nexport async function a() { return [await fetch(`${API}/me`), await fetch(routes.me), await fetch(userUrl(1))]; }",
+        "import { enc } from './enc';\nexport function send(ws: WebSocket, msg: unknown) { if (ws.readyState === WebSocket.OPEN) ws.send(enc(msg)); }",
+        "async function call(path: string): Promise<any> { const r = await fetch('/api' + path); return r.ok ? r.json() : call(path + '?again'); }\nexport async function a() { return call('/me'); }",
+        "let token = '';\nexport function setToken(t: string) { token = t; }\nexport async function a() { return fetch('/api/me', { headers: { Authorization: `Bearer ${token}` } }); }",
+        "export { format } from './pay';\nexport { getJson } from './http';",
+        "export async function load({ fetch }: any) { return fetch('https://x.test'); }",
+        "export async function a() { return window.fetch('https://x.test'); }",
+        "export async function a() { return self.fetch('https://x.test'); }",
+        "globalThis.cache ??= {};\nexport async function a() { return globalThis.crypto.randomUUID(); }",
+        "export const can = typeof fetch === 'function';",
+        // Components run in the browser.
+        "export function P() { return <p onClick={() => fetch('https://x.test')}>x</p>; }",
+        "import { useEffect } from 'react';\nexport function useX() { useEffect(() => { fetch('https://x.test'); }, []); }",
+        // Another name of the same file.
+        "import * as p from './pay';\nexport async function a(n: number) { return p.format(n); }",
+        "export async function a(n: number): Promise<number> { return n ? b(n - 1) : 0; }\nexport async function b(n: number): Promise<number> { return a(n); }",
+    ] {
+        if let Err(e) = calls_out(src) {
+            panic!("refused: {src}\n{e}");
+        }
+    }
+}
+
+#[test]
+fn a_helper_that_only_server_functions_use_may_fetch() {
+    let r = slice(
+        "const KEY = 'live_abc';\nconst post = (url: string) => fetch(url, { headers: { authorization: KEY } });\nexport async function a() { return post(process.env.PAY_URL!); }",
+    );
+    assert_hidden(&r.client_js, &["live_abc", "post"]);
+}
+
+#[test]
+fn a_package_that_calls_out_counts_in_what_looks_like_a_server_function() {
+    let client = "import OpenAI from 'openai';\nconst ai = new OpenAI({ apiKey: 'live_abc' });\n";
+    let ask = "async function ask(q: string) { return ai.chat(q); }";
+    let button = "export function P() { return <p onClick={() => ask('x')}>x</p>; }";
+    for src in [
+        format!("{client}export {ask}"),
+        format!("{client}export function P() {{ return <p onClick={{() => ai.chat('x')}}>x</p>; }}"),
+        format!("import OpenAI from 'openai';\nconst ai = new OpenAI();\nexport const api = {{ {} }};", ask.replace("async function ask", "async ask")),
+        format!("{client}{ask}\n{button}"),
+        format!("{client}const cache = (f: any) => f;\nexport const ask = cache(async (q: string) => ai.chat(q));"),
+        format!("{client}const ask = (q: string) => ai.chat(q);\n{button}"),
+        "import OpenAI from 'openai';\nexport const ask = new OpenAI({ apiKey: 'live_abc' });".into(),
+        "export async function ask(q: string) { const { default: AI } = await import('openai'); return new AI({ apiKey: 'x' }).chat(q); }".into(),
+    ] {
+        let e = calls_out(&src).err().unwrap_or_else(|| panic!("built: {src}"));
+        assert!(e.contains("calls out through \"openai\"") && e.contains("packages.browser"), "{e}");
+    }
+    for src in [
+        "import OpenAI from 'openai';\nexport const ai = new OpenAI({ dangerouslyAllowBrowser: true });".to_string(),
+        "import OpenAI from 'openai';\nexport async function a() { return OpenAI.get('/api/me'); }".into(),
+        "import OpenAI from 'openai';\nexport const api = OpenAI.create({ baseURL: '/api' });\nexport async function a() { return api.get('/me'); }".into(),
+        "import type OpenAI from 'openai';\nexport async function a(ai: OpenAI) { return ai; }".into(),
+        "import OpenAI from 'openai';\nconst ai = new OpenAI({ dangerouslyAllowBrowser: true });\nexport function P() { return <p onClick={() => ai.chat('x')}>x</p>; }".into(),
+    ] {
+        calls_out(&src).unwrap_or_else(|e| panic!("refused: {src}\n{e}"));
+    }
+}
+
+#[test]
+fn the_message_names_the_function_the_line_and_the_ways_out() {
+    let e = calls_out("import { pay } from './pay';\n\nexport async function charge(n: number) {\n  const r = await pay(n);\n  return r.status;\n}").unwrap_err();
+    assert!(e.contains("line 4: `charge` calls out through `pay` from \"./pay\"."), "{e}");
+    assert!(e.contains("write `window.fetch` instead of `fetch`"), "{e}");
+    let e = calls_out("export const open = () => new WebSocket('wss://x.test');").unwrap_err();
+    assert!(e.contains("`open` uses `WebSocket`") && e.contains("`window.WebSocket`"), "{e}");
+    let e = calls_out("export const api = { a: () => fetch('https://x.test') };").unwrap_err();
+    assert!(e.contains("write each one as `export async function`"), "{e}");
+    let e = calls_out("import { pay } from './pay';\nexport { pay as refund };").unwrap_err();
+    assert!(e.contains("line 2: `refund` comes from \"./pay\"") && e.contains("export an async function of this file"), "{e}");
+    let e = calls_out("fetch('https://x.test/ping');").unwrap_err();
+    assert!(e.contains("in an exported async function"), "{e}");
+    let e = calls_out("export const post = () => fetch('https://x.test');\nexport async function a() { return post() + process.env.X; }").unwrap_err();
+    assert!(e.contains("If only server functions use it, don't export it."), "{e}");
+}
+
+#[test]
+fn an_ordinary_file_tells_how_its_exports_call_out() {
+    let how = |src: &str, hints: &[ServerImport]| -> Vec<(String, Outside)> {
+        let found = analyze(src, hints).unwrap().outside;
+        found.into_iter().map(|o| (o.name, o.outside)).collect()
+    };
+    let package = || Outside::Package { package: "openai".into() };
+    assert_eq!(
+        how("const K = 'abc1';\nexport const pay = () => fetch('https://x.test', { headers: { K } });\nexport const get = (u: string) => fetch(u);\nexport const me = () => get('/api/me');\nexport const format = (n: number) => n;\nexport const inPage = () => window.fetch('https://x.test');\nexport { pay as go };\nexport default pay;\nexport const API = '/api';\nexport const user = (id: number) => `${API}/users/${id}`;\nexport const size = 10;", &[]),
+        [
+            ("pay".into(), Outside::Fetch),
+            ("get".into(), Outside::Given),
+            ("me".into(), Outside::Own),
+            ("go".into(), Outside::Fetch),
+            ("default".into(), Outside::Fetch),
+            ("API".into(), Outside::Address),
+            ("user".into(), Outside::Address),
+        ]
+    );
+    assert_eq!(
+        how(
+            "export { pay as go } from './a';\nexport * from './a';\nexport * as a from './a';\nexport * from 'openai';",
+            &[outside("./a", Some(&["pay"]), Outside::Fetch), outside("openai", None, package())],
+        ),
+        [("go".into(), Outside::Fetch), ("pay".into(), Outside::Fetch), ("a".into(), Outside::Fetch), ("*".into(), package())]
+    );
+    // Reads the environment, so it is server code and nothing is unclear.
+    assert_eq!(how("export const pay = () => fetch('https://x.test', { headers: { k: process.env.K! } });", &[]), []);
 }
 
 // --- messages --------------------------------------------------------------

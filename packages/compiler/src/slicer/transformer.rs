@@ -8,6 +8,7 @@ use swc_core::ecma::visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 use super::classifier::{
     export_name, is_reexport, unwrap_expr, Classifier, DeclKind, ItemInfo, ServerImport, ServerImports,
 };
+use super::reach::Outside;
 use super::param_types::{check_of_default, LocalTypes};
 use crate::accessibility_scanner::{AccessibilityScanner, AccessibilityViolation};
 use crate::secret_scanner::{literal_specifier, str_value};
@@ -343,13 +344,8 @@ fn without_imports(item: ModuleItem, unused: &HashSet<String>) -> Option<ModuleI
         .then_some(ModuleItem::ModuleDecl(ModuleDecl::Import(i)))
 }
 
-/// Client module: server functions become stubs, other server code goes, and so
-/// does everything that only server code was using.
-fn build_client_module(
-    module: &Module,
-    items: &[ItemInfo],
-    known: &ServerImports,
-) -> (Module, Vec<RpcFunction>) {
+/// Items the browser doesn't get, and the names nothing it gets uses.
+fn left_out(items: &[ItemInfo]) -> (HashSet<usize>, HashSet<String>) {
     // Names only the removed code used. Private declarations among them are
     // server code in practice (`const STAFF_NOTE = "..."`), so they go as well,
     // which can free up more names.
@@ -383,7 +379,17 @@ fn build_client_module(
         }
         gone.extend(more);
     };
+    (gone, unused)
+}
 
+/// Client module: server functions become stubs, other server code goes, and so
+/// does everything that only server code was using.
+fn build_client_module(
+    module: &Module,
+    items: &[ItemInfo],
+    known: &ServerImports,
+    (gone, unused): &(HashSet<usize>, HashSet<String>),
+) -> (Module, Vec<RpcFunction>) {
     let types = LocalTypes::new(module);
     let mut removed_names: HashSet<String> = HashSet::new();
     let mut body = vec![];
@@ -412,7 +418,7 @@ fn build_client_module(
             .filter(|item| !is_server_import(item, known))
             .filter_map(|item| without_server_reexports(item, known))
             .filter_map(|item| without_exports(item, &removed_names))
-            .filter_map(|item| without_imports(item, &unused))
+            .filter_map(|item| without_imports(item, unused))
             .collect(),
         ..module.clone()
     };
@@ -621,9 +627,13 @@ impl Transformer {
         // Classify
         let classifier = Classifier::classify_with(&module, &known, true);
 
-        if !classifier.errors.is_empty() {
-            let lines: Vec<String> = classifier
-                .errors
+        let left_out = left_out(&classifier.items);
+        let errors = match &classifier.errors[..] {
+            [] => classifier.unclear_calls(&left_out.0),
+            errors => errors.to_vec(),
+        };
+        if !errors.is_empty() {
+            let lines: Vec<String> = errors
                 .iter()
                 .map(|e| format!("line {}: {}", line(e.span.lo), e.message))
                 .collect();
@@ -632,7 +642,7 @@ impl Transformer {
             });
         }
 
-        let (client_module, rpc) = build_client_module(&module, &classifier.items, &known);
+        let (client_module, rpc) = build_client_module(&module, &classifier.items, &known, &left_out);
         let client_header = "// [blazefw:client] Auto-generated client bundle.\n";
         let client_js = format!("{}{}", client_header, emit_module(&client_module, cm.clone()));
 
@@ -671,6 +681,16 @@ pub struct Analysis {
     pub server_exports: Vec<String>,
     /// Holds server code at all, exported or not.
     pub has_server_code: bool,
+    /// Exports that call out with `fetch`, and how.
+    pub outside: Vec<OutsideExport>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct OutsideExport {
+    /// `*` when a package's `export *` makes the names unknowable.
+    pub name: String,
+    #[serde(flatten)]
+    pub outside: Outside,
 }
 
 pub fn analyze(source: &str, server_imports: &[ServerImport]) -> Result<Analysis, TransformError> {
@@ -687,6 +707,11 @@ pub fn analyze(source: &str, server_imports: &[ServerImport]) -> Result<Analysis
         has_server_code: classifier.items.iter().any(|i| i.server)
             || imports.0.iter().any(|s| known.touches_server(s)),
         imports: imports.0,
+        outside: classifier
+            .outside_exports(&module, &known)
+            .into_iter()
+            .map(|(name, outside)| OutsideExport { name, outside })
+            .collect(),
     })
 }
 

@@ -194,20 +194,55 @@ compiler which names lead to server code.
 
   Put the check inside `closeAccount`, or in `before`. When it isn't a check but
   part of how the page works, move the function to an ordinary file
+- a `fetch` to another site that doesn't say where it runs. `fetch` works in the
+  browser and on the server, so BlazeFW can't tell which you mean, and a key in it
+  would be public:
+
+  ```ts
+  const KEY = '...';
+  export async function refund(id: number) {
+    return fetch(`https://pay.example/refund/${id}`, { headers: { authorization: KEY } });
+  }
+  ```
+
+  - for the server, read the key or the address from `process.env` or a
+    `*.server.ts` file. That makes it a server function, so return data
+    (`(await fetch(...)).json()`) and not the response itself
+  - for the browser, write `window.fetch` (`self.fetch` in a web worker)
+
+  A public API without a key stops too, because a key can be anywhere in an
+  address. The rule follows your own files and index files, and covers `WebSocket`
+  and packages that call out by themselves, such as `axios` or an API client. If
+  one of those belongs in the browser, move the function to an ordinary file, or
+  allow the package everywhere with `packages.browser`. Packages that need React
+  don't count.
+
+  These pass, unless a key is written into the headers: a call to your site's own
+  address (`fetch('/api/me')`, `axios.get('/api/me')`), and a function that goes
+  where its caller says (`(url) => fetch(url)`), because then the caller is looked
+  at. Components, hooks and code that uses `window` or `XMLHttpRequest` pass too:
+  they only run in the browser, so don't put a key there
 - a server function that isn't `async` and doesn't say it returns a `Promise`. The
   browser always gets a promise, and TypeScript would say otherwise
 
 **What is not caught**
 
-- a secret typed straight into a file that shows no sign of being server code:
-  `export const apiKey = "..."`. Read secrets from `process.env`, or name the file
-  `*.server.ts`: nothing in it can reach the browser. That name is never needed
-  for files that already show they are server code. The build also warns about
-  strings with a telling format, such as `sk_live_...` or a database address with
-  a password, but it can't know every format
-- a function that needs no server resource but should not be public, such as a
-  pricing rule, or a call to a payment service with `fetch`. It counts as shared
-  code and is sent to the browser. `vite build` lists these functions by name
+- a secret typed straight into an ordinary file that a page or component uses:
+  `export const apiKey = "..."`. The `fetch` rule above only looks at the functions
+  of `.blazefw` files and what they use. Read secrets from `process.env`, or name
+  the file `*.server.ts`: nothing in it can reach the browser. That name is never
+  needed for files that already show they are server code. The build also warns
+  about strings with a telling format, such as `sk_live_...` or a database address
+  with a password, but it can't know every format
+- a key that the `fetch` rule can't see: one handed over while the app runs
+  (`configure({ key: "..." })`, `setKey("...")`), one in the path of your own
+  address or in its `URLSearchParams`, a helper loaded with `import.meta.glob` or
+  `` import(`./${name}.ts`) ``, a CommonJS helper, and a package that hides its
+  `fetch` well. `vite build` lists the functions that go to the browser by name
+- a function that needs no server resource and calls nobody, but should not be
+  public, such as a pricing rule or a signature made with `crypto.subtle`. It
+  counts as shared code and is sent to the browser. `vite build` lists these
+  functions by name
 - an exported function that only calls another exported server function. Both
   sides can run it, so its text is sent to the browser: with an exported
   `query(sql)`, the SQL in `getUser` is public, and so is `query` itself. Don't
