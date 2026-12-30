@@ -21,8 +21,8 @@ importers:
   apps/web:
     dependencies:
       '@blazefw/server':
-        specifier: npm:@blazefw/server@0.2.1
-        version: 0.2.1
+        specifier: npm:@blazefw/server@0.3.0
+        version: 0.3.0
       react:
         specifier: ^18.3.1
         version: 18.3.1
@@ -31,11 +31,11 @@ importers:
         version: 18.3.1(react@18.3.1)
     devDependencies:
       '@blazefw/compiler':
-        specifier: npm:@blazefw/compiler@0.4.0
-        version: 0.4.0
+        specifier: npm:@blazefw/compiler@0.5.0
+        version: 0.5.0
       '@blazefw/vite-plugin':
-        specifier: npm:@blazefw/vite-plugin@0.4.1
-        version: 0.4.1
+        specifier: npm:@blazefw/vite-plugin@0.5.0
+        version: 0.5.0
       '@types/node':
         specifier: ^22.0.0
         version: 22.19.15
@@ -584,14 +584,14 @@ packages:
   '@bcoe/v8-coverage@0.2.3':
     resolution: {integrity: sha512-0hYQ8SB4Db5zvZB4axdMHGwEaQjkZzFjQiN9LVYvIFB2nSUHW9tYpxWriPrWDASIxiaXax83REcLxuSdnGPZtw==}
 
-  '@blazefw/compiler@0.4.0':
-    resolution: {integrity: sha512-3l1yfVn0pz8o8RyD5Aswf5aojs5TljJ+rUA8oB42aFpPA0u0F3jXIhA/1ixzdw4WJUQy/c2PyVELjNacOuNbJA==}
+  '@blazefw/compiler@0.5.0':
+    resolution: {integrity: sha512-K76DDQvUnrBWVVBFmCG4SsEFjnkSGywf6xXABXAjROmGvwFjBEd/UmJ3IxzTKM5FnuHP5k2LXvQTnqHdISGByA==}
 
-  '@blazefw/server@0.2.1':
-    resolution: {integrity: sha512-NNw0l0VuHAF4m8nSlcjshILgdVAJccqpXk2Mv2fBduiT5o6jG7M68qXYk2eEyKelUmFru3WDZwMoRG8oQVEXow==}
+  '@blazefw/server@0.3.0':
+    resolution: {integrity: sha512-9+tZEYuLI7qQGhK9Coa9f36SF7QJi3GjD5HmqvfdvOVV8uvkNlX+bmDjiVovcAlwXSu6d9qLXQNfxoQ5/3fzjQ==}
 
-  '@blazefw/vite-plugin@0.4.1':
-    resolution: {integrity: sha512-tc5lK7jBQjz0IQSJJvx+UL8e0oMf2GZRc9K/Dnk38WxLf14UttEkvczcFVbE+nZQ6lc4cTIVtJIML2311ZHOhw==}
+  '@blazefw/vite-plugin@0.5.0':
+    resolution: {integrity: sha512-duoSztsoEdYsmC5szmb2IUpe/R/9BVaFGxGrxHayNPF2pSs6oGGCkD23Wn0LlQSCfmxtSIV41nznB+Yn8ivZ/w==}
 
   '@clack/core@0.4.1':
     resolution: {integrity: sha512-Pxhij4UXg8KSr7rPek6Zowm+5M22rbd2g1nfojHJkxp5YkFqiZ2+YLEM/XGVIzvGOcM0nqjIFxrpDwWRZYWYjA==}
@@ -3671,17 +3671,17 @@ snapshots:
 
   '@bcoe/v8-coverage@0.2.3': {}
 
-  '@blazefw/compiler@0.4.0': {}
+  '@blazefw/compiler@0.5.0': {}
 
-  '@blazefw/server@0.2.1':
+  '@blazefw/server@0.3.0':
     dependencies:
       '@hono/node-server': 2.0.4(hono@4.12.25)
       hono: 4.12.25
 
-  '@blazefw/vite-plugin@0.4.1':
+  '@blazefw/vite-plugin@0.5.0':
     dependencies:
-      '@blazefw/compiler': 0.4.0
-      '@blazefw/server': 0.2.1
+      '@blazefw/compiler': 0.5.0
+      '@blazefw/server': 0.3.0
 
   '@clack/core@0.4.1':
     dependencies:
