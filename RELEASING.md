@@ -17,11 +17,14 @@ How to publish the `@blazefw/*` packages (and `create-blazefw`) to npm.
 
 | Package | npm now | this release | why it changed |
 |---|---|---|---|
-| `@blazefw/vite-plugin` | 0.4.0 | **0.4.1** | names the file in Vite 8's build errors, and keeps Vite 8's longer list of files that dev doesn't serve |
-| `create-blazefw` | 0.2.5 | **0.2.6** | new projects get Vite 8 instead of 5 |
+| `@blazefw/compiler` | 0.4.0 | **0.5.0** | reads parameter types from other files, generics, tuples and types that contain themselves; interfaces of one name merge |
+| `@blazefw/server` | 0.2.1 | **0.3.0** | checks tuples and types that contain themselves; a value that fits several options of a union keeps what any of them declares; `null` in a list stands for a part that was left out |
+| `@blazefw/vite-plugin` | 0.4.1 | **0.5.0** | hands the compiler the files that types are imported from; `uncheckedArgs` option |
+| `create-blazefw` | 0.2.6 | **0.2.7** | new projects ask for the versions above |
 
-Publish them in this order: the starter asks for the new versions of the others, and
-`pnpm -r publish` would put it first.
+Publish them in this order: the plugin asks for exactly this compiler and server, and the
+starter asks for the new versions of the others. `pnpm -r publish` would put the starter
+first, so each package is published by name.
 
 Don't publish `@blazefw/crdt` from a checkout without a WASM build: it has no
 `prepack`, so that would publish its stub.
@@ -47,7 +50,10 @@ node scripts/scaffold-e2e.mjs
 ### 2. Dry run
 
 ```bash
-pnpm -r publish --dry-run
+pnpm --filter "@blazefw/compiler" publish --tag next --dry-run
+pnpm --filter "@blazefw/server" publish --tag next --dry-run
+pnpm --filter "@blazefw/vite-plugin" publish --tag next --dry-run
+pnpm --filter "create-blazefw" publish --tag next --dry-run
 ```
 
 It should name exactly the packages above. Versions that npm already has are
@@ -56,16 +62,19 @@ skipped.
 ### 3. Publish as `next`
 
 ```bash
-pnpm -r publish --tag next
+pnpm --filter "@blazefw/compiler" publish --tag next
+pnpm --filter "@blazefw/server" publish --tag next
+pnpm --filter "@blazefw/vite-plugin" publish --tag next
+pnpm --filter "create-blazefw" publish --tag next
 ```
 
 `next` leaves `latest` alone until step 5, so nobody gets the new version without
 asking for it. A package that is new on npm is the exception: npm makes its first
 version `latest` whatever the tag.
 
-- Dependencies go first. pnpm turns their `workspace:*` into the version it publishes.
+- In this order: dependencies first. pnpm turns their `workspace:*` into the version it publishes.
 - If your npm account asks for a one-time code, add `--otp=<code>`.
-- If it stops halfway, fix the cause and run it again. It skips what is already up.
+- If one fails, fix the cause and go on from that command.
 
 ### 4. Try it as a stranger, in a real browser
 
@@ -92,15 +101,17 @@ pnpm dev
 Once for each package in the table:
 
 ```bash
-npm dist-tag add "@blazefw/vite-plugin@0.4.1" latest
-npm dist-tag add create-blazefw@0.2.6 latest
+npm dist-tag add "@blazefw/compiler@0.5.0" latest
+npm dist-tag add "@blazefw/server@0.3.0" latest
+npm dist-tag add "@blazefw/vite-plugin@0.5.0" latest
+npm dist-tag add create-blazefw@0.2.7 latest
 ```
 
 ### 6. Tag
 
 ```bash
-git tag -a v0.4.1 -m "Release vite-plugin 0.4.1, create-blazefw 0.2.6"
-git push origin v0.4.1
+git tag -a v0.5.0 <merge commit> -m "Release compiler 0.5.0, server 0.3.0, vite-plugin 0.5.0, create-blazefw 0.2.7"
+git push origin v0.5.0
 ```
 
 ### 7. Move the demo to it
@@ -115,8 +126,8 @@ and open a pull request. Merging deploys the demo.
 ## If something goes wrong
 
 - **A publish half-failed** (e.g. `@blazefw/compiler` went up but `@blazefw/vite-plugin`
-  errored): fix the cause, then re-run `pnpm -r publish --tag next` — it skips what's already on
-  npm and resumes.
+  errored): fix the cause, then go on from the command that failed. Running an earlier one
+  again does no harm: with `--filter`, pnpm skips a version that npm already has.
 - **Published a bad version:** `npm unpublish @blazefw/<pkg>@<version>` works within 72h
   of publishing *and* if nothing depends on it yet. Otherwise deprecate that version
   and ship a patch.

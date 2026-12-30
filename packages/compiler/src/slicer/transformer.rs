@@ -9,7 +9,7 @@ use super::classifier::{
     export_name, is_reexport, unwrap_expr, Classifier, DeclKind, ItemInfo, ServerImport, ServerImports,
 };
 use super::reach::Outside;
-use super::param_types::{check_of_default, LocalTypes};
+use super::param_types::{check_of_default, TypeSources, Types, WantedType};
 use crate::accessibility_scanner::{AccessibilityScanner, AccessibilityViolation};
 use crate::secret_scanner::{literal_specifier, str_value};
 
@@ -52,6 +52,8 @@ pub struct SliceResult {
     pub calls: Vec<String>,
     /// Exported async functions that run in the browser, with all their text.
     pub browser_functions: Vec<String>,
+    /// Imports that parameter types come from, and that weren't handed over.
+    pub wanted_types: Vec<WantedType>,
 }
 
 /// One endpoint: `POST /api/__blazefw/<name>` with a JSON object of named args.
@@ -69,6 +71,9 @@ pub struct RpcParam {
     pub rest: bool,
     /// What the argument has to look like. See `param_types.rs`.
     pub check: serde_json::Value,
+    /// The checks that `{ "ref": name }` stands for: types that contain themselves.
+    #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
+    pub defs: serde_json::Map<String, serde_json::Value>,
     /// Parts of the declared type that are not checked, by name.
     pub unchecked: Vec<String>,
 }
@@ -84,6 +89,7 @@ impl SliceResult {
             "violations": self.violations,
             "calls": self.calls,
             "browser_functions": self.browser_functions,
+            "wanted_types": self.wanted_types,
         })
     }
 
@@ -160,7 +166,12 @@ fn server_functions_export(rpc: &[RpcFunction]) -> String {
 
 /// Wire names for a parameter list. Default values stay on the server: an
 /// omitted argument is left out of the JSON, so the real function fills it in.
-fn rpc_params<'a>(pats: impl Iterator<Item = &'a Pat>, types: &LocalTypes) -> Vec<RpcParam> {
+fn rpc_params<'a>(
+    pats: impl Iterator<Item = &'a Pat>,
+    own: Option<&TsTypeParamDecl>,
+    types: &Types,
+) -> Vec<RpcParam> {
+    let own: Vec<String> = own.map_or(vec![], |d| d.params.iter().map(|p| p.name.sym.to_string()).collect());
     fn ident_name(pat: &Pat) -> Option<String> {
         match pat {
             Pat::Ident(b) => Some(b.id.sym.to_string()),
@@ -186,9 +197,9 @@ fn rpc_params<'a>(pats: impl Iterator<Item = &'a Pat>, types: &LocalTypes) -> Ve
                 Pat::Assign(a) if ty.is_none() => check_of_default(&a.right),
                 _ => None,
             };
-            let (check, unchecked) = match from_default {
-                Some(check) => (check, vec![]),
-                None => types.check(ty),
+            let (check, defs, unchecked) = match from_default {
+                Some(check) => (check, Default::default(), vec![]),
+                None => types.check(ty, &own),
             };
             RpcParam {
                 name: ident_name(pat).unwrap_or_else(|| format!("arg{i}")),
@@ -198,6 +209,7 @@ fn rpc_params<'a>(pats: impl Iterator<Item = &'a Pat>, types: &LocalTypes) -> Ve
                 } else {
                     check
                 },
+                defs,
                 unchecked,
             }
         })
@@ -224,7 +236,7 @@ fn param_pat(p: &RpcParam) -> Pat {
 /// records the endpoint it calls.
 struct Stubber<'a> {
     item: &'a ItemInfo,
-    types: &'a LocalTypes<'a>,
+    types: &'a Types<'a>,
     rpc: Option<RpcFunction>,
 }
 
@@ -239,7 +251,7 @@ impl Stubber<'_> {
 
 impl VisitMut for Stubber<'_> {
     fn visit_mut_function(&mut self, f: &mut Function) {
-        let (params, body) = self.stub(rpc_params(f.params.iter().map(|p| &p.pat), self.types));
+        let (params, body) = self.stub(rpc_params(f.params.iter().map(|p| &p.pat), f.type_params.as_deref(), self.types));
         f.params = params
             .into_iter()
             .map(|pat| Param { span: DUMMY_SP, decorators: vec![], pat })
@@ -252,7 +264,7 @@ impl VisitMut for Stubber<'_> {
     }
 
     fn visit_mut_arrow_expr(&mut self, a: &mut ArrowExpr) {
-        let (params, body) = self.stub(rpc_params(a.params.iter(), self.types));
+        let (params, body) = self.stub(rpc_params(a.params.iter(), a.type_params.as_deref(), self.types));
         a.params = params;
         a.is_async = true;
         a.return_type = None;
@@ -389,8 +401,8 @@ fn build_client_module(
     items: &[ItemInfo],
     known: &ServerImports,
     (gone, unused): &(HashSet<usize>, HashSet<String>),
+    types: &Types,
 ) -> (Module, Vec<RpcFunction>) {
-    let types = LocalTypes::new(module);
     let mut removed_names: HashSet<String> = HashSet::new();
     let mut body = vec![];
     let mut rpc = vec![];
@@ -616,6 +628,15 @@ impl Transformer {
         source: &str,
         server_imports: &[ServerImport],
     ) -> Result<SliceResult, TransformError> {
+        Self::transform_with_types(source, server_imports, &TypeSources::default())
+    }
+
+    /// Like [`Transformer::transform_with`], given the files that types are imported from.
+    pub fn transform_with_types(
+        source: &str,
+        server_imports: &[ServerImport],
+        type_sources: &TypeSources,
+    ) -> Result<SliceResult, TransformError> {
         let known = ServerImports::new(server_imports);
         let (mut module, cm) = parse(source, false)?;
         let line = |pos: BytePos| cm.lookup_char_pos(pos).line;
@@ -642,7 +663,16 @@ impl Transformer {
             });
         }
 
-        let (client_module, rpc) = build_client_module(&module, &classifier.items, &known, &left_out);
+        // A types file that doesn't parse is the app's to fix where it is used.
+        // Here its types stay unchecked, and listed.
+        let type_files: Vec<(String, Module)> = type_sources
+            .files
+            .iter()
+            .filter_map(|(key, file)| Some((key.clone(), parse_types(&file.source, key)?)))
+            .collect();
+        let types = Types::new(&module, type_sources, &type_files);
+        let (client_module, rpc) =
+            build_client_module(&module, &classifier.items, &known, &left_out, &types);
         let client_header = "// [blazefw:client] Auto-generated client bundle.\n";
         let client_js = format!("{}{}", client_header, emit_module(&client_module, cm.clone()));
 
@@ -664,6 +694,7 @@ impl Transformer {
             violations: a11y.violations,
             calls: classifier.server_calls(&module, &known),
             browser_functions: classifier.browser_functions(),
+            wanted_types: types.wanted(),
         })
     }
 }
@@ -772,6 +803,23 @@ fn parse(source: &str, maybe_plain_ts: bool) -> Result<(Module, Lrc<SourceMap>),
                 e.into_kind().msg()
             ),
         })
+}
+
+/// A file that only types are taken from: `.ts`, `.tsx` or `.d.ts`, by its name.
+fn parse_types(source: &str, name: &str) -> Option<Module> {
+    let cm: Lrc<SourceMap> = Default::default();
+    let fm = cm.new_source_file(FileName::Anon.into(), source.to_string());
+    let dts = [".d.ts", ".d.mts", ".d.cts"].iter().any(|end| name.ends_with(end));
+    // Plain TypeScript first: `<T>(x: T) => x` isn't valid in a .tsx file.
+    [false, true].into_iter().find_map(|tsx| {
+        let lexer = Lexer::new(
+            Syntax::Typescript(TsSyntax { tsx, dts, decorators: true, ..Default::default() }),
+            Default::default(),
+            StringInput::from(&*fm),
+            None,
+        );
+        Parser::new_from(lexer).parse_module().ok()
+    })
 }
 
 // ---------------------------------------------------------------------------

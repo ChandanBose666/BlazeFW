@@ -14,6 +14,8 @@ use compiler::slicer::{analyze, Transformer};
 /// Options:
 /// - `--server-imports '[{"source":"./db","names":["db"]}]'`: imports known to
 ///   lead to server code. `"names": null` means everything they export.
+/// - `--types`: stdin is JSON instead, `{ "source": "...", "types": { ... } }`, with the
+///   files that types are imported from. They are too long for a command line.
 /// - `--analyze`: read an ordinary file instead, and report what it imports and
 ///   which of its exports are server code. Nothing is split.
 ///
@@ -34,11 +36,13 @@ fn main() -> ExitCode {
 
 fn run() -> Result<String, String> {
     let mut analyze_only = false;
+    let mut with_types = false;
     let mut server_imports = vec![];
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--analyze" => analyze_only = true,
+            "--types" => with_types = true,
             "--server-imports" => {
                 let json = args.next().ok_or("--server-imports needs a value")?;
                 server_imports = serde_json::from_str(&json)
@@ -57,7 +61,17 @@ fn run() -> Result<String, String> {
         let analysis = analyze(&source, &server_imports).map_err(|e| e.to_string())?;
         return serde_json::to_string(&analysis).map_err(|e| e.to_string());
     }
-    Transformer::transform_with(&source, &server_imports)
+    let mut types = Default::default();
+    if with_types {
+        #[derive(serde::Deserialize)]
+        struct Input {
+            source: String,
+            types: compiler::slicer::TypeSources,
+        }
+        let input: Input = serde_json::from_str(&source).map_err(|e| format!("--types: {e}"))?;
+        (source, types) = (input.source, input.types);
+    }
+    Transformer::transform_with_types(&source, &server_imports, &types)
         .map(|r| r.to_json().to_string())
         .map_err(|e| e.to_string())
 }

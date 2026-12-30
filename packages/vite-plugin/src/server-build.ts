@@ -134,15 +134,26 @@ export function serverNotes(root: string, endpoints: readonly Endpoint[]): strin
   ];
 }
 
-/** The server's entry module, or an error message. */
+const isBefore03 = (version: string) => /^0\.[012]\./.test(version);
+
+/** The server's entry module, or an error message. `serverVersion`: the app's @blazefw/server. */
 export function serverEntry(
   config: { root: string; cacheDir: string; base: string; build: { outDir: string } },
+  serverVersion?: string,
 ): { code: string; notes: string[] } | { error: string } {
   const list = readList(config.cacheDir);
   if (!list) {
     return { error: "run `vite build` before `vite build --ssr`: it finds out which functions the site calls." };
   }
   const { endpoints } = list;
+  // The checks are written for the server of 0.3.0: how it reads unions and lists, `tuple` and `ref`.
+  if (serverVersion && isBefore03(serverVersion) && endpoints.length > 0) {
+    return {
+      error:
+        `@blazefw/server ${serverVersion} is too old for this @blazefw/vite-plugin: it would drop parts of honest ` +
+        `calls or refuse them. Raise @blazefw/server to 0.3.0 or newer, together with the plugin.`,
+    };
+  }
   const changed = changedSince(list, config.root);
   const files = [...new Set(endpoints.map((e) => e.file))];
   const outDir = resolve(config.root, config.build.outDir);

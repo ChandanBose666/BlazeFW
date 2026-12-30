@@ -22,6 +22,15 @@ export interface SliceResult {
   calls: string[];
   /** Exported async functions that run in the browser, with all their text. */
   browser_functions: string[];
+  /** Imports that parameter types come from, and that the compiler wasn't given. */
+  wanted_types?: { /** The file that imports it; empty for the file itself. */ from: string; source: string }[];
+}
+
+/** The files that types are imported from, by path. */
+export interface TypeSources {
+  /** Where the imports of the file being split lead. */
+  imports: Record<string, string>;
+  files: Record<string, { source: string; /** Where its own imports lead. */ imports: Record<string, string> }>;
 }
 
 export interface RpcFunction {
@@ -119,7 +128,7 @@ function findBinaryPath(): string | null {
 // ---------------------------------------------------------------------------
 
 interface WasmCompiler {
-  compile(source: string, serverImports: ServerImport[]): Promise<SliceResult>;
+  compile(source: string, serverImports: ServerImport[], types?: TypeSources): Promise<SliceResult>;
   analyze(source: string, serverImports: ServerImport[]): Promise<Analysis>;
 }
 
@@ -159,8 +168,9 @@ async function loadWasm(): Promise<WasmCompiler> {
 export function sliceSource(
   source: string,
   serverImports: ServerImport[] = [],
+  types?: TypeSources,
 ): Promise<SliceResult> {
-  return runCompiler("compile", source, serverImports);
+  return runCompiler("compile", source, serverImports, types);
 }
 
 /** Reports what an ordinary file imports and which of its exports are server code. */
@@ -179,6 +189,7 @@ async function runCompiler<M extends keyof WasmCompiler>(
   mode: M,
   source: string,
   serverImports: ServerImport[],
+  types?: TypeSources,
 ): Promise<Awaited<ReturnType<WasmCompiler[M]>>> {
   type Result = Awaited<ReturnType<WasmCompiler[M]>>;
   const bin = findBinaryPath();
@@ -188,9 +199,11 @@ async function runCompiler<M extends keyof WasmCompiler>(
     const args = [
       ...(mode === "analyze" ? ["--analyze"] : []),
       ...(serverImports.length > 0 ? ["--server-imports", JSON.stringify(serverImports)] : []),
+      ...(types ? ["--types"] : []),
     ];
     const result = spawnSync(bin, args, {
-      input: source,
+      // Whole files don't fit on a command line.
+      input: types ? JSON.stringify({ source, types }) : source,
       encoding: "utf8",
       timeout: 10_000,
       maxBuffer: 64 * 1024 * 1024,
@@ -216,7 +229,7 @@ async function runCompiler<M extends keyof WasmCompiler>(
   // --- WASM fallback path (no native binary / no Rust installed) ---
   const wasm = await loadWasm();
   try {
-    return (await wasm[mode](source, serverImports)) as Result;
+    return (await wasm[mode](source, serverImports, types)) as Result;
   } catch (cause) {
     // The WASM build throws a bare string, which Vite prints as "undefined".
     if (typeof cause === "string") throw new Error(`[blazefw] ${cause}`);
