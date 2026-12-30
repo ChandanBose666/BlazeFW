@@ -887,7 +887,7 @@ fn a_renamed_import_is_not_taken_for_another_type_of_that_name() {
 fn types_that_go_round_in_a_circle_end() {
     // Two types that contain themselves, put together.
     let p = params("type Tree = { kids: Tree[]; id: string };\ntype Extra = { kids: Extra[]; meta: string };\nexport async function f(x: Tree & Extra)");
-    assert_eq!(p[0].unchecked, ["a type made with &"]);
+    assert!(p[0].unchecked.is_empty());
     // Not TypeScript, but what a file looks like halfway through an edit.
     params("type A = B;\ntype B = A;\nexport async function f(x: Partial<A>)");
     let r = params_with(
@@ -1389,4 +1389,44 @@ fn every_kind_of_component_that_uses_server_code_gets_the_same_message() {
 fn an_object_of_functions_is_named_when_it_brings_server_code_along() {
     let e = error("function q(s: string) { return process.env.DB + s; }\nexport const api = { list: () => q('all') };");
     assert!(e.contains("line 2: `api` goes to the browser and uses `q`") && !e.contains("Make it `async`"), "{e}");
+}
+
+#[test]
+fn two_types_that_contain_themselves_are_joined_once() {
+    use serde_json::json;
+    let started = std::time::Instant::now();
+    let p = params(
+        r#"
+interface Tree { v: string; kids: Tree[]; links: Tree[] }
+interface Extra { note: string; kids: Extra[]; links: Extra[] }
+export async function f(a: Tree & Extra)"#,
+    );
+    assert!(started.elapsed().as_secs() < 2, "each field was joined again");
+    let list = json!({ "array": { "ref": "Tree & Extra" } });
+    let joined = json!({ "object": { "v": "string", "note": "string", "kids": list, "links": list } });
+    assert_eq!(p[0].defs["Tree & Extra"], joined);
+    assert_eq!(p[0].unchecked, Vec::<String>::new());
+    // Each one's lists hold the other.
+    let p = params(
+        r#"
+interface A { a: string; kids: B[]; links: B[] }
+interface B { b: string; kids: A[]; links: A[] }
+export async function f(a: A & B)"#,
+    );
+    assert!(started.elapsed().as_secs() < 2, "each field was joined again");
+    assert_eq!(p[0].unchecked, Vec::<String>::new());
+}
+
+#[test]
+fn a_renamed_class_is_not_taken_for_another_type_of_that_name() {
+    let r = params_with(
+        "import type { Order, User as Account } from './types';\nexport async function f(a: { o: Order; a: Account })",
+        &[(
+            "types.ts",
+            "export class User { id = '' }\nexport interface Account { no: number; first: string; second: string; third: string; fourth: string }\nexport interface Order { account: Account }",
+            &[],
+        )],
+    );
+    assert_eq!(r.rpc[0].params[0].check["object"]["a"], "any");
+    assert_eq!(r.rpc[0].params[0].unchecked, ["User"]);
 }

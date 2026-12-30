@@ -70,7 +70,7 @@ enum Local<'a> {
     Interface(&'a TsInterfaceDecl),
     Enum(&'a TsEnumDecl),
     /// A class of that name. Its fields belong to the type, and aren't read.
-    Class,
+    Class(&'a ClassDecl),
 }
 
 enum Export {
@@ -169,7 +169,7 @@ impl<'a> File<'a> {
                 Decl::TsTypeAlias(a) => (&a.id, Local::Alias(a)),
                 Decl::TsInterface(i) => (&i.id, Local::Interface(i)),
                 Decl::TsEnum(e) => (&e.id, Local::Enum(e)),
-                Decl::Class(c) => (&c.ident, Local::Class),
+                Decl::Class(c) => (&c.ident, Local::Class(c)),
                 _ => continue,
             };
             if exported {
@@ -603,7 +603,8 @@ impl Reader<'_, '_> {
             Some(Local::Alias(a)) => a.id.sym.to_string(),
             Some(Local::Interface(i)) => i.id.sym.to_string(),
             Some(Local::Enum(e)) => e.id.sym.to_string(),
-            _ => name.to_string(),
+            Some(Local::Class(c)) => c.ident.sym.to_string(),
+            None => name.to_string(),
         };
         let name = name.as_str();
         // The arguments are written where the type is used, so they are read there.
@@ -817,14 +818,35 @@ impl Reader<'_, '_> {
         if self.anding >= MAX_GENERIC_DEPTH {
             return self.unknown("a type made with &");
         }
+        // Two types with fields are joined once, and referred to after that: types that
+        // contain themselves would be joined again at every field that leads back to them.
+        let (x, y) = (self.look(&a), self.look(&b));
+        if !x["object"].is_object() || !y["object"].is_object() {
+            self.anding += 1;
+            let check = self.both_of(x, y);
+            self.anding -= 1;
+            return check;
+        }
+        let name = match (a["ref"].as_str(), b["ref"].as_str()) {
+            (Some(a), Some(b)) => format!("{a} & {b}"),
+            _ => "joined".to_string(),
+        };
+        let key = format!("&:{x}:{y}:[]");
+        if self.open.contains(&key) || self.done.contains_key(&key) {
+            return self.refer(&key, &name);
+        }
+        self.open.push(key.clone());
         self.anding += 1;
-        let check = self.both_of(a, b);
+        let check = self.both_of(x, y);
         self.anding -= 1;
-        check
+        self.open.pop();
+        let short = check.to_string().len() <= INLINE;
+        self.done.insert(key.clone(), check.clone());
+        if short { check } else { self.refer(&key, &name) }
     }
 
+    /// Both are looked through to what they stand for.
     fn both_of(&mut self, a: Value, b: Value) -> Value {
-        let (a, b) = (self.look(&a), self.look(&b));
         if a == b || b == json!("any") {
             return b;
         }

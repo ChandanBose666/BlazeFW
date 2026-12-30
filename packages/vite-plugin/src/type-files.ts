@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, resolve as resolvePath } from "node:path";
 import { normalizePath } from "vite";
 import type { SliceResult, TypeSources } from "./bridge.js";
@@ -90,7 +90,8 @@ function packageTypes(source: string, importer: string): string | undefined {
         .filter((c): c is string => typeof c === "string")
         .map((c) => resolvePath(root, c))
         .find(isFile);
-      if (found) return found;
+      // pnpm links to the package, and keeps what it imports next to the real one.
+      if (found) return realpathSync(found);
     }
     if (dir === dirname(dir)) return undefined;
   }

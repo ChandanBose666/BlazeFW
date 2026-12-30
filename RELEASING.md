@@ -126,8 +126,8 @@ and open a pull request. Merging deploys the demo.
 ## If something goes wrong
 
 - **A publish half-failed** (e.g. `@blazefw/compiler` went up but `@blazefw/vite-plugin`
-  errored): fix the cause, then go on from the command that failed — npm refuses a version that is already on
-  npm and resumes.
+  errored): fix the cause, then go on from the command that failed. Running an earlier one
+  again does no harm: with `--filter`, pnpm skips a version that npm already has.
 - **Published a bad version:** `npm unpublish @blazefw/<pkg>@<version>` works within 72h
   of publishing *and* if nothing depends on it yet. Otherwise deprecate that version
   and ship a patch.
