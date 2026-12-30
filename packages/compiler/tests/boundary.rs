@@ -800,6 +800,77 @@ fn a_type_that_a_file_keeps_to_itself_is_not_taken_for_an_exported_one() {
 }
 
 #[test]
+fn a_field_that_is_narrowed_with_and_keeps_the_narrower_check() {
+    use serde_json::json;
+    let p = params(
+        r#"interface User { id: string; role: 'user' | 'admin' }
+type SignUp = User & { role: 'user' };
+export async function f(a: SignUp, b: { id: string } & { id: 'a' | 'b' }, c: { id?: string } & { id: string },
+    d: 'x' | (string & {}), e: { n: 1 | 2 | 3 } & { n: 2 | 3 } & { n: number })"#,
+    );
+    let checks: Vec<_> = p.iter().map(|p| p.check.clone()).collect();
+    assert_eq!(checks, [
+        json!({ "object": { "id": "string", "role": { "literal": "user" } } }),
+        json!({ "object": { "id": { "union": [{ "literal": "a" }, { "literal": "b" }] } } }),
+        json!({ "object": { "id": "string" } }),
+        json!({ "union": [{ "literal": "x" }, "string"] }),
+        json!({ "object": { "n": { "union": [{ "literal": 2 }, { "literal": 3 }] } } }),
+    ]);
+    assert!(p.iter().all(|p| p.unchecked.is_empty()));
+}
+
+#[test]
+fn an_empty_type_next_to_fields_adds_nothing_and_takes_nothing_away() {
+    use serde_json::json;
+    let p = params(
+        r#"interface Base {}
+interface Order extends Base { id: string }
+type With<T = {}> = { id: string } & T;
+export async function f(a: Order, b: { id: string } & {}, c: With, d: Base, e: { inner: {} }[],
+    g: Record<string | number, boolean>)"#,
+    );
+    let order = json!({ "object": { "id": "string" } });
+    let checks: Vec<_> = p.iter().map(|p| p.check.clone()).collect();
+    assert_eq!(checks, [
+        order.clone(),
+        order.clone(),
+        order,
+        // Alone, it takes every value but null.
+        json!("any"),
+        json!({ "array": { "object": { "inner": "any" } } }),
+        json!({ "record": "boolean" }),
+    ]);
+    let unchecked: Vec<_> = p.iter().map(|p| p.unchecked.join(",")).collect();
+    assert_eq!(unchecked, ["", "", "", "{}", "{}", ""]);
+}
+
+#[test]
+fn a_declaration_file_that_exports_from_elsewhere_keeps_the_rest_to_itself() {
+    use serde_json::json;
+    // What `tsc` writes: no `export {}`, and `Options` is still private.
+    let r = params_with(
+        "import type { Options, Order } from 'pkg';\nexport async function f(o: Options, r: Order)",
+        &[
+            ("pkg.d.ts", "interface Options { gift: boolean }\nexport interface Order { o: Options }\nexport * from './b';", &[("./b", "b.d.ts")]),
+            ("b.d.ts", "export interface Options { colour: string }", &[]),
+        ],
+    );
+    let p = &r.rpc[0].params;
+    assert_eq!(p[0].check, json!({ "object": { "colour": "string" } }));
+    assert_eq!(p[1].check, json!({ "object": { "o": { "object": { "gift": "boolean" } } } }));
+    for from in ["export { X } from './b';", "export default Order;"] {
+        let r = params_with(
+            "import type { Options } from 'pkg';\nexport async function f(o: Options)",
+            &[
+                ("pkg.d.ts", &format!("interface Options {{ gift: boolean }}\ninterface Order {{ o: Options }}\n{from}"), &[("./b", "b.d.ts")]),
+                ("b.d.ts", "export interface X { colour: string }", &[]),
+            ],
+        );
+        assert_eq!(r.rpc[0].params[0].unchecked, ["Options"], "{from}");
+    }
+}
+
+#[test]
 fn where_typescript_lets_more_through_than_the_text_says_the_check_gives_way() {
     use serde_json::json;
     let p = params(
@@ -843,7 +914,7 @@ export async function f<Item, Other>(
     ]);
     let unchecked: Vec<_> = p.iter().map(|p| p.unchecked.join(",")).collect();
     assert_eq!(unchecked, [
-        "", "{}", "Empty", "{}", "", "", "Account", "Item", "Other", "", "",
+        "", "{}", "{}", "{}", "", "", "Account", "Item", "Other", "", "",
         "Record with keys the compiler can't list (any key passes)",
         "a template literal type (any text passes)",
         "a type made with &", "", "Worked",
@@ -964,13 +1035,14 @@ export async function f(a: Partial<Omit<User, Keys>>, b: Pick<User, 'id'> & { no
         json!("number"),
         json!({ "union": [lit(json!("on")), lit(json!("off"))] }),
         json!({ "object": { "since": opt("number") } }),
-        json!("any"),
+        // The narrower side of `&`.
+        json!({ "union": [lit(json!("id")), lit(json!("role"))] }),
         json!("any"),
         json!("any"),
     ]);
     let unchecked: Vec<_> = p.iter().map(|p| p.unchecked.join(",")).collect();
-    assert_eq!(unchecked[7..], ["a type made with &", "Imported", "K,Omit"]);
-    assert!(unchecked[..7].iter().all(String::is_empty), "{unchecked:?}");
+    assert_eq!(unchecked[8..], ["Imported", "K,Omit"]);
+    assert!(unchecked[..8].iter().all(String::is_empty), "{unchecked:?}");
 }
 
 // --- checks that run in the browser ----------------------------------------

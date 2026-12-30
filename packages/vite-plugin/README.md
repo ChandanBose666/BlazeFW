@@ -131,7 +131,7 @@ The compiler also turns the parameter types of server functions into checks, and
 
 A type that another file adds to with `declare module './types' { interface User { role: string } }` is read without that addition, because nothing imports the file that makes it. `role` is then dropped from a call. Write the property into the type itself.
 
-Checks for tuples, and for a named type that is used more than once in a parameter, need `@blazefw/server` 0.3.0 or newer. Most apps have such a type, so with an older server `vite build --ssr` stops and says to raise it.
+Upgrading: raise `@blazefw/server` to 0.3.0 or newer together with the plugin. The checks are written for that server; 0.2.x would drop parts of honest calls or refuse them. So `vite build --ssr` stops with an older server when the site has a server function, and says to raise it.
 
 An ordinary file is never split. If the browser needs part of a file that also uses a server package or reads `process.env`, the build stops and names the file. A secret typed into a file that shows no sign of being server code is not caught, unless the file is called `*.server.ts`; the repository README lists what is and isn't covered.
 

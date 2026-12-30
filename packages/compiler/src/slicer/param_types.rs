@@ -127,7 +127,7 @@ impl<'a> File<'a> {
                         continue;
                     }
                     ModuleDecl::ExportNamed(e) => {
-                        export_list |= e.src.is_none();
+                        export_list = true;
                         for s in &e.specifiers {
                             let ExportSpecifier::Named(n) = s else { continue };
                             let orig = export_name(&n.orig);
@@ -141,6 +141,7 @@ impl<'a> File<'a> {
                         continue;
                     }
                     ModuleDecl::ExportAll(a) => {
+                        export_list = true;
                         file.stars.push(str_value(&a.src));
                         continue;
                     }
@@ -148,11 +149,13 @@ impl<'a> File<'a> {
                         decl: DefaultDecl::TsInterfaceDecl(i),
                         ..
                     }) => {
+                        export_list = true;
                         file.exports.insert("default".into(), Export::Local(i.id.sym.to_string()));
                         file.decls.entry(i.id.sym.to_string()).or_default().push(Local::Interface(i));
                         continue;
                     }
                     ModuleDecl::ExportDefaultExpr(e) => {
+                        export_list = true;
                         if let Expr::Ident(i) = e.expr.as_ref() {
                             file.exports.insert("default".into(), Export::Local(i.sym.to_string()));
                         }
@@ -296,8 +299,6 @@ impl<'a> Types<'a> {
             Some(ty) => reader.read(ty),
             None => reader.unknown("no type"),
         };
-        reader.unknown.sort();
-        reader.unknown.dedup();
         let all: Map<String, Value> = reader
             .names
             .iter()
@@ -311,12 +312,21 @@ impl<'a> Types<'a> {
                 None
             });
         }
-        let defs = all
+        let mut defs: Map<String, Value> = all
             .iter()
             .filter(|(name, _)| uses.get(*name).is_some_and(|n| *n > 1))
             .map(|(name, def)| (name.clone(), write_out(def, &all, &uses)))
             .collect();
-        (write_out(&check, &all, &uses), defs, reader.unknown)
+        let mut check = write_out(&check, &all, &uses);
+        // `{}` that nothing added a field to: every value but null fits it.
+        let mut empty = false;
+        defs.values_mut().chain([&mut check]).for_each(|part| open_empty(part, &mut empty));
+        if empty {
+            reader.unknown.push("{}".to_string());
+        }
+        reader.unknown.sort();
+        reader.unknown.dedup();
+        (check, defs, reader.unknown)
     }
 }
 
@@ -360,6 +370,40 @@ fn swap_refs(check: &Value, swap: &mut dyn FnMut(&str) -> Option<Value>) -> Valu
         }
     }
     Value::Object(out)
+}
+
+/// An object type without fields becomes "any". Until the end it stays an
+/// object, so that `{ id: string } & {}` and `extends Empty` keep their fields.
+fn open_empty(check: &mut Value, found: &mut bool) {
+    if *check == json!({ "object": {} }) {
+        (*check, *found) = (json!("any"), true);
+        return;
+    }
+    let Some(forms) = check.as_object_mut() else { return };
+    for (form, inner) in forms.iter_mut() {
+        match (form.as_str(), inner) {
+            ("union" | "tuple", Value::Array(items)) => items.iter_mut().for_each(|item| open_empty(item, found)),
+            ("object", Value::Object(fields)) => fields.values_mut().for_each(|field| open_empty(field, found)),
+            ("array" | "record" | "rest", inner) => open_empty(inner, found),
+            _ => {}
+        }
+    }
+}
+
+/// Every value of `narrow` is one of `wide`, as far as two single checks can tell.
+fn covers(wide: &Value, narrow: &Value) -> bool {
+    if wide == narrow {
+        return true;
+    }
+    if *wide == json!({ "object": {} }) {
+        return !["null", "undefined", "any"].iter().any(|not| narrow == not);
+    }
+    match (wide.as_str(), narrow.get("literal")) {
+        (Some("string"), Some(l)) => l.is_string(),
+        (Some("number"), Some(l)) => l.is_number(),
+        (Some("boolean"), Some(l)) => l.is_boolean(),
+        _ => false,
+    }
 }
 
 /// Types that are used once can't contain themselves, so this ends.
@@ -472,8 +516,6 @@ impl Reader<'_, '_> {
                 let parts = i.types.iter().map(|t| self.read(t)).collect();
                 self.all_of(parts, true)
             }
-            // Every value but null fits `{}`: it doesn't say "an object without fields".
-            TsType::TsTypeLit(l) if l.members.is_empty() => self.unknown("{}"),
             TsType::TsTypeLit(l) => self.members(&l.members),
             TsType::TsTypeRef(r) => self.reference(r),
             _ => self.unknown("a type the compiler doesn't read"),
@@ -617,9 +659,7 @@ impl Reader<'_, '_> {
                     parts.push(self.members(&i.body.body));
                 }
                 // What it declares itself is the narrower one, or TypeScript would complain.
-                let check = self.all_of(parts, false);
-                // An interface without fields takes any value but null.
-                if check == json!({ "object": {} }) { self.unknown(name) } else { check }
+                self.all_of(parts, false)
             }
             _ => self.unknown(name),
         }
@@ -654,7 +694,9 @@ impl Reader<'_, '_> {
                         json!({ "object": fields })
                     }
                     None => {
-                        if keys != json!("string") && keys != json!("number") && keys != json!("any") {
+                        let any_key = |k: &Value| ["string", "number", "any"].iter().any(|kind| k == kind);
+                        let options = keys.get("union").and_then(Value::as_array);
+                        if !options.map_or(any_key(&keys), |o| o.iter().all(any_key)) {
                             self.unknown.push("Record with keys the compiler can't list (any key passes)".to_string());
                         }
                         json!({ "record": value })
@@ -709,6 +751,10 @@ impl Reader<'_, '_> {
         if parts.len() == 1 {
             return parts.remove(0);
         }
+        if deep {
+            let first = parts.remove(0);
+            return parts.into_iter().fold(first, |all, part| self.both(all, part));
+        }
         let mut all = Map::new();
         for part in parts {
             let part = self.look(&part);
@@ -716,17 +762,27 @@ impl Reader<'_, '_> {
                 return if part == json!("any") { part } else { self.unknown("a type made with &") };
             };
             for (key, check) in fields {
-                let check = match all.remove(key) {
-                    Some(before) if deep => self.both(before, check.clone()),
-                    _ => check.clone(),
-                };
-                all.insert(key.clone(), check);
+                all.insert(key.clone(), check.clone());
             }
         }
         json!({ "object": all })
     }
 
-    /// One field that both sides of `&` declare: it has what either says.
+    /// The options of a check, each looked through to what it stands for.
+    fn options(&self, check: &Value) -> Vec<Value> {
+        match check.get("union").and_then(Value::as_array) {
+            Some(options) => options.iter().map(|o| self.look(o)).collect(),
+            None => vec![check.clone()],
+        }
+    }
+
+    /// Every option of `narrow` fits one of `wide`.
+    fn fits(&self, narrow: &Value, wide: &Value) -> bool {
+        let wide = self.options(wide);
+        self.options(narrow).iter().all(|n| wide.iter().any(|w| covers(w, n)))
+    }
+
+    /// `A & B`: a value has to fit both.
     fn both(&mut self, a: Value, b: Value) -> Value {
         if a == b {
             return a;
@@ -738,11 +794,26 @@ impl Reader<'_, '_> {
         if a == json!("any") {
             return a;
         }
-        if a.get("object").is_some() && b.get("object").is_some() {
-            return self.all_of(vec![a, b], true);
+        if let (Some(x), Some(y)) = (a["object"].as_object(), b["object"].as_object()) {
+            let mut all = x.clone();
+            for (key, check) in y {
+                let check = match all.remove(key) {
+                    Some(before) => self.both(before, check.clone()),
+                    None => check.clone(),
+                };
+                all.insert(key.clone(), check);
+            }
+            return json!({ "object": all });
         }
         if let (Some(x), Some(y)) = (a.get("array"), b.get("array")) {
             return json!({ "array": self.both(x.clone(), y.clone()) });
+        }
+        // `'user' | 'admin'` and `'user'`: the narrower side is the whole answer.
+        if self.fits(&b, &a) {
+            return b;
+        }
+        if self.fits(&a, &b) {
+            return a;
         }
         self.unknown("a type made with &")
     }

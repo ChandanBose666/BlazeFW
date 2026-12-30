@@ -72,7 +72,8 @@ export async function getUser(id) {
   allows none.
 - Arguments are checked against the types the function was written with, as far
   as the compiler can read them (400 otherwise). See `src/rpc/args.ts`. A type
-  that contains itself may nest 200 levels deep in one argument. A property that
+  that contains itself may nest 200 named types deep in one argument (two
+  named types on each level make that 100 levels). A property that
   is added to a type with `declare module` in another file is not known to the
   check, and is dropped: write it into the type itself.
 - `blazefw.server.ts` decides who may call (see "Who may call").

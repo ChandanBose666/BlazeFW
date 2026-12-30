@@ -767,15 +767,16 @@ test("the uncheckedArgs option stops the build at an argument it can't check", a
   await build(app(TYPED("id: string, when: string"), { uncheckedArgs: "error" }));
 });
 
-test("an older @blazefw/server is not handed checks it can't read", async () => {
+test("an older @blazefw/server is not built with checks it reads differently", async () => {
   const old = { "node_modules/@blazefw/server/package.json": `{"name":"@blazefw/server","version":"0.2.1","type":"module","main":"index.js"}` };
   const ssr = (config) => build({ ...config, plugins: [blazefw({ sync: false })], build: { ssr: true } });
+  // Any server function: 0.2.x drops what a second fitting option of a union declares, and refuses null in a list.
   const plain = app({ ...TYPED("id: string"), ...old });
   await build(plain);
-  await ssr(plain);
-  const tuple = app({ ...TYPED("at: [number, number]"), ...old });
-  await build(tuple);
-  await assert.rejects(ssr(tuple), /@blazefw\/server 0\.2\.1 can't check the arguments of getUser[^]*0\.3\.0/);
+  await assert.rejects(ssr(plain), /@blazefw\/server 0\.2\.1 is too old[^]*0\.3\.0[^]*together with the plugin/);
+  const current = app({ ...TYPED("id: string"), "node_modules/@blazefw/server/package.json": old["node_modules/@blazefw/server/package.json"].replace("0.2.1", "0.3.0") });
+  await build(current);
+  await ssr(current);
 });
 
 test("the server build notices an edited types file", async () => {

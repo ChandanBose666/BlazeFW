@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import type { UserConfig } from "vite";
-import type { Check } from "@blazefw/server/dev";
 import type { RpcFunction } from "./bridge.js";
 
 /**
@@ -135,19 +134,6 @@ export function serverNotes(root: string, endpoints: readonly Endpoint[]): strin
   ];
 }
 
-/**
- * `tuple` and `ref`, which @blazefw/server reads from 0.3.0 on. An older one
- * would refuse honest calls. `ref` is common: any named type used twice.
- */
-function isNewCheck(check: Check | undefined): boolean {
-  if (typeof check !== "object") return false;
-  if ("tuple" in check || "ref" in check) return true;
-  if ("array" in check) return isNewCheck(check.array);
-  if ("record" in check) return isNewCheck(check.record);
-  if ("union" in check) return check.union.some(isNewCheck);
-  return "object" in check && Object.values(check.object).some(isNewCheck);
-}
-
 const isBefore03 = (version: string) => /^0\.[012]\./.test(version);
 
 /** The server's entry module, or an error message. `serverVersion`: the app's @blazefw/server. */
@@ -160,12 +146,12 @@ export function serverEntry(
     return { error: "run `vite build` before `vite build --ssr`: it finds out which functions the site calls." };
   }
   const { endpoints } = list;
-  const tooNew = endpoints.filter(({ fn }) => fn.params.some((p) => isNewCheck(p.check))).map((e) => e.fn.name);
-  if (serverVersion && isBefore03(serverVersion) && tooNew.length > 0) {
+  // The checks are written for the server of 0.3.0: how it reads unions and lists, `tuple` and `ref`.
+  if (serverVersion && isBefore03(serverVersion) && endpoints.length > 0) {
     return {
       error:
-        `@blazefw/server ${serverVersion} can't check the arguments of ${tooNew.join(", ")}: types that are ` +
-        `used more than once and lists of a fixed shape need 0.3.0 or newer. Raise @blazefw/server in your package.json.`,
+        `@blazefw/server ${serverVersion} is too old for this @blazefw/vite-plugin: it would drop parts of honest ` +
+        `calls or refuse them. Raise @blazefw/server to 0.3.0 or newer, together with the plugin.`,
     };
   }
   const changed = changedSince(list, config.root);
