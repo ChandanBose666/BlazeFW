@@ -77,10 +77,31 @@ const EXPECTED = {
   undefined: "left out",
 };
 
-const size = (v: unknown) => (typeof v === "object" && v !== null ? Object.keys(v).length : 0);
 
 const isObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
+
+/**
+ * What two options of a union let through of one value: every property that
+ * either of them declares, at every level. TypeScript accepts `{ a, b }` for
+ * `{ a: string } | { b: string }`, so neither may be dropped.
+ */
+function merge(a: unknown, b: unknown): unknown {
+  if (Array.isArray(a) && Array.isArray(b)) return a.map((item, i) => merge(item, b[i]));
+  if (!isObject(a) || !isObject(b)) return a;
+  // Not `out[key] = ...`: a property called `__proto__` would be something else.
+  const out = new Map(Object.entries(a));
+  for (const [key, value] of Object.entries(b)) out.set(key, out.has(key) ? merge(out.get(key), value) : value);
+  return Object.fromEntries(out);
+}
+
+/** One item of a list. JSON has no undefined: a part that was left out arrives as null. */
+function applyItem(check: Check, value: unknown, path: string, scope: Scope, depth: number): Applied {
+  const result = apply(check, value, path, scope, depth);
+  if (!("error" in result) || value !== null) return result;
+  const leftOut = apply(check, undefined, path, scope, depth);
+  return "error" in leftOut ? result : leftOut;
+}
 
 /**
  * Returns the value with undeclared properties left out. TypeScript says they
@@ -127,8 +148,7 @@ function apply(
     for (const option of check.union) {
       const result = apply(option, value, path, scope, depth);
       if ("error" in result) errors.set(option, result.error);
-      // `{ id } | { id, note }`: the option that recognises more is the right one.
-      else if (!best || size(result.value) > size(best.value)) best = result;
+      else best = best ? { value: merge(best.value, result.value) } : result;
     }
     if (best) return best;
     // With one real option, its own message says more than "one of".
@@ -140,7 +160,7 @@ function apply(
     if (!Array.isArray(value)) return { error: `${path} must be a list` };
     const items: unknown[] = [];
     for (const [i, item] of value.entries()) {
-      const result = apply(check.array, item, `${path}[${i}]`, scope, depth);
+      const result = applyItem(check.array, item, `${path}[${i}]`, scope, depth);
       if ("error" in result) return result;
       items.push(result.value);
     }
@@ -155,12 +175,7 @@ function apply(
     const items: unknown[] = [];
     for (let i = 0; i < Math.max(value.length, tuple.length); i++) {
       const item = tuple[i] ?? rest!;
-      let result = apply(item, value[i], `${path}[${i}]`, scope, depth);
-      // JSON has no undefined: in a list, a part that was left out arrives as null.
-      if ("error" in result && value[i] === null) {
-        const leftOut = apply(item, undefined, `${path}[${i}]`, scope, depth);
-        if (!("error" in leftOut)) result = leftOut;
-      }
+      const result = applyItem(item, value[i], `${path}[${i}]`, scope, depth);
       if ("error" in result) return result;
       if (i < value.length) items.push(result.value);
     }

@@ -8,8 +8,9 @@
 //! - `{ "literal": 1 }`, `{ "array": T }`, `{ "record": T }`, `{ "union": [T, ...] }`
 //! - `{ "object": { "name": T, ... } }`
 //! - `{ "tuple": [T, ...], "rest": T }`: a list of that length; `rest` when it may go on
-//! - `{ "ref": "Tree" }`: the check of that name in the parameter's `defs`, for a
-//!   type that contains itself
+//! - `{ "ref": "Tree" }`: the check of that name in the parameter's `defs`. A named
+//!   type that is used more than once is written there once, so models that link
+//!   to each other stay small, and a type may contain itself.
 //!
 //! Types from other files are followed when the caller hands those files over
 //! (`TypeSources`). What can't be read becomes `"any"` and is listed, so that the
@@ -17,7 +18,7 @@
 //! call, so when in doubt it is `"any"`.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use swc_core::ecma::ast::*;
@@ -27,6 +28,8 @@ use crate::secret_scanner::str_value;
 
 /// Generic types inside generic types end here, and are listed.
 const MAX_DEPTH: usize = 32;
+/// A named type whose check is this short is written out again, not referred to.
+const INLINE: usize = 80;
 
 /// Files that types are imported from, read by the caller (the Vite plugin),
 /// because the compiler only ever sees text.
@@ -35,8 +38,10 @@ pub struct TypeSources {
     /// Where the imports of the file being split lead: specifier to a key of `files`.
     #[serde(default)]
     pub imports: HashMap<String, String>,
+    /// In the order of their keys: the same files have to give the same checks
+    /// every time, or the server build takes them for changed.
     #[serde(default)]
-    pub files: HashMap<String, TypeFile>,
+    pub files: BTreeMap<String, TypeFile>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -60,6 +65,8 @@ enum Local<'a> {
     Alias(&'a TsTypeAliasDecl),
     Interface(&'a TsInterfaceDecl),
     Enum(&'a TsEnumDecl),
+    /// A class of that name. Its fields belong to the type, and aren't read.
+    Class,
 }
 
 enum Export {
@@ -75,6 +82,10 @@ struct File<'a> {
     key: &'a str,
     /// Several for one name: interfaces merge.
     decls: HashMap<String, Vec<Local<'a>>>,
+    /// Declared with `export`. Another file can't see the rest.
+    exported: HashSet<String>,
+    /// A `.d.ts` without `export {}` or `export =` exports all it declares.
+    all_exported: bool,
     /// Local name to specifier and the name there. `None`: `import * as T`.
     imports: HashMap<String, (String, Option<String>)>,
     exports: HashMap<String, Export>,
@@ -86,11 +97,16 @@ struct File<'a> {
 impl<'a> File<'a> {
     fn new(key: &'a str, module: &'a Module, links: &'a HashMap<String, String>) -> Self {
         let mut file = File { key, links: Some(links), ..Default::default() };
+        let mut export_list = false;
         for item in &module.body {
-            let decl = match item {
-                ModuleItem::Stmt(Stmt::Decl(d)) => d,
+            let (decl, exported) = match item {
+                ModuleItem::Stmt(Stmt::Decl(d)) => (d, false),
                 ModuleItem::ModuleDecl(m) => match m {
-                    ModuleDecl::ExportDecl(e) => &e.decl,
+                    ModuleDecl::ExportDecl(e) => (&e.decl, true),
+                    ModuleDecl::TsExportAssignment(_) => {
+                        export_list = true;
+                        continue;
+                    }
                     ModuleDecl::Import(i) => {
                         let source = str_value(&i.src);
                         for s in &i.specifiers {
@@ -107,6 +123,7 @@ impl<'a> File<'a> {
                         continue;
                     }
                     ModuleDecl::ExportNamed(e) => {
+                        export_list |= e.src.is_none();
                         for s in &e.specifiers {
                             let ExportSpecifier::Named(n) = s else { continue };
                             let orig = export_name(&n.orig);
@@ -145,10 +162,16 @@ impl<'a> File<'a> {
                 Decl::TsTypeAlias(a) => (&a.id, Local::Alias(a)),
                 Decl::TsInterface(i) => (&i.id, Local::Interface(i)),
                 Decl::TsEnum(e) => (&e.id, Local::Enum(e)),
+                Decl::Class(c) => (&c.ident, Local::Class),
                 _ => continue,
             };
+            if exported {
+                file.exported.insert(name.sym.to_string());
+            }
             file.decls.entry(name.sym.to_string()).or_default().push(local);
         }
+        let dts = [".d.ts", ".d.mts", ".d.cts"].iter().any(|end| key.ends_with(end));
+        file.all_exported = dts && !export_list;
         file
     }
 }
@@ -236,7 +259,8 @@ impl<'a> Types<'a> {
             }
             None => {}
         }
-        if let Some(locals) = f.decls.get(name) {
+        // Not what the file keeps to itself: another file may export the same name.
+        if let Some(locals) = f.decls.get(name).filter(|_| f.all_exported || f.exported.contains(name)) {
             return Ok(Some((file, locals.clone())));
         }
         let mut missing = false;
@@ -251,15 +275,17 @@ impl<'a> Types<'a> {
     }
 
     /// The check for one parameter, the checks it refers to by name, and the
-    /// names of the types it can't follow.
-    pub fn check(&self, ty: Option<&TsType>) -> (Value, Map<String, Value>, Vec<String>) {
+    /// names of the types it can't follow. `own`: the type parameters of the
+    /// function itself, which say nothing about what arrives.
+    pub fn check(&self, ty: Option<&TsType>, own: &[String]) -> (Value, Map<String, Value>, Vec<String>) {
         let mut reader = Reader {
             types: self,
+            own,
             file: 0,
             bound: HashMap::new(),
             open: vec![],
-            referred: HashSet::new(),
-            defs: Map::new(),
+            done: HashMap::new(),
+            names: vec![],
             unknown: vec![],
         };
         let check = match ty {
@@ -268,26 +294,75 @@ impl<'a> Types<'a> {
         };
         reader.unknown.sort();
         reader.unknown.dedup();
-        (check, reader.defs, reader.unknown)
+        let all: Map<String, Value> = reader
+            .names
+            .iter()
+            .map(|(key, name)| (name.clone(), reader.done.get(key).cloned().unwrap_or(json!("any"))))
+            .collect();
+        // A type that is used in one place is written out there.
+        let mut uses: HashMap<String, usize> = HashMap::new();
+        for part in all.values().chain([&check]) {
+            swap_refs(part, &mut |name| {
+                *uses.entry(name.to_string()).or_default() += 1;
+                None
+            });
+        }
+        let defs = all
+            .iter()
+            .filter(|(name, _)| uses.get(*name).is_some_and(|n| *n > 1))
+            .map(|(name, def)| (name.clone(), write_out(def, &all, &uses)))
+            .collect();
+        (write_out(&check, &all, &uses), defs, reader.unknown)
     }
 }
 
 struct Reader<'a, 'b> {
     types: &'b Types<'a>,
+    own: &'b [String],
     /// The file whose text is being read.
     file: usize,
     /// The type parameters of the declaration being read: `T` in `Box<T>`.
     bound: HashMap<String, Value>,
-    /// Names being read right now. A type that contains itself is found here.
+    /// Types being read right now. A type that contains itself is found here.
     open: Vec<String>,
-    /// Names that a `ref` points at.
-    referred: HashSet<String>,
-    defs: Map<String, Value>,
+    /// Types read so far, by file, name and arguments. Each is read once and
+    /// referred to by name: models that link to each other would otherwise be
+    /// written out again at every link.
+    done: HashMap<String, Value>,
+    /// The types that a `ref` points at, and the name each has in `defs`. In the
+    /// order they were first referred to, which is the same on every run.
+    names: Vec<(String, String)>,
     unknown: Vec<String>,
 }
 
-fn number(n: f64) -> Value {
-    if n.fract() == 0.0 && n.abs() < 9e15 { json!(n as i64) } else { json!(n) }
+/// The check, with each `ref` that `swap` has an answer for replaced by it.
+fn swap_refs(check: &Value, swap: &mut dyn FnMut(&str) -> Option<Value>) -> Value {
+    let Some(forms) = check.as_object() else { return check.clone() };
+    if let Some(name) = forms.get("ref").and_then(Value::as_str) {
+        return swap(name).unwrap_or_else(|| check.clone());
+    }
+    let mut out = forms.clone();
+    for (form, inner) in out.iter_mut() {
+        match (form.as_str(), inner) {
+            ("union" | "tuple", Value::Array(items)) => {
+                items.iter_mut().for_each(|item| *item = swap_refs(item, swap))
+            }
+            // The names in here are the type's fields, not forms of a check.
+            ("object", Value::Object(fields)) => {
+                fields.values_mut().for_each(|field| *field = swap_refs(field, swap))
+            }
+            ("array" | "record" | "rest", inner) => *inner = swap_refs(inner, swap),
+            _ => {}
+        }
+    }
+    Value::Object(out)
+}
+
+/// Types that are used once can't contain themselves, so this ends.
+fn write_out(check: &Value, defs: &Map<String, Value>, uses: &HashMap<String, usize>) -> Value {
+    swap_refs(check, &mut |name| {
+        (uses.get(name) == Some(&1)).then(|| write_out(&defs[name], defs, uses))
+    })
 }
 
 fn optional(check: Value) -> Value {
@@ -322,6 +397,32 @@ impl Reader<'_, '_> {
         json!("any")
     }
 
+    /// `{ "ref": ... }` to a type that is open or done.
+    fn refer(&mut self, key: &str, name: &str) -> Value {
+        if let Some((_, known)) = self.names.iter().find(|(k, _)| k == key) {
+            return json!({ "ref": known });
+        }
+        // `Tree`, and `Tree2` for another type of that name.
+        let taken = |n: &str| self.names.iter().any(|(_, known)| known == n);
+        let free = (2..).map(|i| format!("{name}{i}")).find(|n| !taken(n));
+        let public = if taken(name) { free.unwrap_or_default() } else { name.to_string() };
+        self.names.push((key.to_string(), public.clone()));
+        json!({ "ref": public })
+    }
+
+    /// The check that a `ref` stands for, as far as it is read already.
+    fn look(&self, check: &Value) -> Value {
+        let mut check = check.clone();
+        while let Some(name) = check.get("ref").and_then(Value::as_str) {
+            let key = self.names.iter().find(|(_, known)| known == name).map(|(key, _)| key);
+            match key.and_then(|key| self.done.get(key)) {
+                Some(found) => check = found.clone(),
+                None => break,
+            }
+        }
+        check
+    }
+
     fn read(&mut self, ty: &TsType) -> Value {
         match ty {
             TsType::TsKeywordType(k) => match k.kind {
@@ -352,7 +453,11 @@ impl Reader<'_, '_> {
                     json!({ "literal": n.value as i64 })
                 }
                 TsLit::Number(n) => json!({ "literal": n.value }),
-                TsLit::Tpl(_) => json!("string"),
+                TsLit::Tpl(_) => {
+                    // Checked as text; what the text has to look like isn't.
+                    self.unknown.push("a template literal type (any text passes)".to_string());
+                    json!("string")
+                }
                 TsLit::BigInt(_) => self.unknown("bigint"),
             },
             TsType::TsUnionOrIntersectionType(TsUnionOrIntersectionType::TsUnionType(u)) => {
@@ -361,8 +466,10 @@ impl Reader<'_, '_> {
             }
             TsType::TsUnionOrIntersectionType(TsUnionOrIntersectionType::TsIntersectionType(i)) => {
                 let parts = i.types.iter().map(|t| self.read(t)).collect();
-                self.all_of(parts)
+                self.all_of(parts, true)
             }
+            // Every value but null fits `{}`: it doesn't say "an object without fields".
+            TsType::TsTypeLit(l) if l.members.is_empty() => self.unknown("{}"),
             TsType::TsTypeLit(l) => self.members(&l.members),
             TsType::TsTypeRef(r) => self.reference(r),
             _ => self.unknown("a type the compiler doesn't read"),
@@ -389,6 +496,7 @@ impl Reader<'_, '_> {
                 return self.unknown("a tuple with ... before its end");
             }
             let list = self.read(ty);
+            let list = self.look(&list);
             match list.get("array") {
                 Some(item) => rest = Some(item.clone()),
                 None if list == json!("any") => return list,
@@ -427,14 +535,13 @@ impl Reader<'_, '_> {
     ) -> Value {
         // The arguments are written where the type is used, so they are read there.
         let args: Vec<Value> = args.map_or(vec![], |p| p.params.iter().map(|a| self.read(a)).collect());
-        let key = if file == 0 && args.is_empty() {
-            name.to_string()
-        } else {
-            format!("{name}:{file}{}", if args.is_empty() { String::new() } else { json!(args).to_string() })
-        };
+        let key = format!("{file}:{name}:{}", json!(args));
         if self.open.contains(&key) {
-            self.referred.insert(key.clone());
-            return json!({ "ref": key });
+            return self.refer(&key, name);
+        }
+        if let Some(check) = self.done.get(&key) {
+            let short = check.to_string().len() <= INLINE;
+            return if short { check.clone() } else { self.refer(&key, name) };
         }
         if self.open.len() >= MAX_DEPTH {
             return self.unknown(name);
@@ -445,10 +552,9 @@ impl Reader<'_, '_> {
         let check = self.body(name, &locals, args);
         (self.file, self.bound) = outer;
         self.open.pop();
-        if self.referred.contains(&key) {
-            self.defs.insert(key, check.clone());
-        }
-        check
+        let short = check.to_string().len() <= INLINE;
+        self.done.insert(key.clone(), check.clone());
+        if short { check } else { self.refer(&key, name) }
     }
 
     /// `Box<number>`: `T` stands for the check of `number` while `Box` is read.
@@ -505,7 +611,10 @@ impl Reader<'_, '_> {
                     }
                     parts.push(self.members(&i.body.body));
                 }
-                self.all_of(parts)
+                // What it declares itself is the narrower one, or TypeScript would complain.
+                let check = self.all_of(parts, false);
+                // An interface without fields takes any value but null.
+                if check == json!({ "object": {} }) { self.unknown(name) } else { check }
             }
             _ => self.unknown(name),
         }
@@ -514,6 +623,10 @@ impl Reader<'_, '_> {
     fn named(&mut self, name: &str, args: Option<&TsTypeParamInstantiation>) -> Value {
         if let Some(check) = self.bound.get(name).filter(|_| args.is_none()) {
             return check.clone();
+        }
+        // `f<Item>(x: Item)`: whatever the caller says it is.
+        if self.open.is_empty() && self.own.iter().any(|own| own == name) {
+            return self.unknown(name);
         }
         match self.types.find(self.file, name) {
             Ok(Some(found)) => return self.declared(name, found, args),
@@ -524,7 +637,25 @@ impl Reader<'_, '_> {
         match (name, args) {
             ("Array" | "ReadonlyArray", [item]) => json!({ "array": self.read(item) }),
             ("Readonly", [inner]) => self.read(inner),
-            ("Record", [_, value]) => json!({ "record": self.read(value) }),
+            ("Record", [keys, value]) => {
+                let value = self.read(value);
+                let keys = self.read(keys);
+                let keys = self.look(&keys);
+                match literals(&keys) {
+                    // `Record<'a' | 'b', number>` has those two fields and no others.
+                    Some(names) => {
+                        let fields: Map<String, Value> =
+                            names.into_iter().map(|name| (name, value.clone())).collect();
+                        json!({ "object": fields })
+                    }
+                    None => {
+                        if keys != json!("string") && keys != json!("number") && keys != json!("any") {
+                            self.unknown.push("Record with keys the compiler can't list (any key passes)".to_string());
+                        }
+                        json!({ "record": value })
+                    }
+                }
+            }
             ("Partial" | "Required", [inner]) => {
                 let inner = self.read(inner);
                 self.change_fields(name, inner, |_, check| {
@@ -533,7 +664,8 @@ impl Reader<'_, '_> {
             }
             ("Pick" | "Omit", [inner, keys]) => {
                 let inner = self.read(inner);
-                let Some(keys) = literals(&self.read(keys)) else { return self.unknown(name) };
+                let keys = self.read(keys);
+                let Some(keys) = literals(&self.look(&keys)) else { return self.unknown(name) };
                 self.change_fields(name, inner, |key, check| {
                     (keys.iter().any(|k| k == key) == (name == "Pick")).then_some(check)
                 })
@@ -549,7 +681,7 @@ impl Reader<'_, '_> {
         check: Value,
         change: impl Fn(&str, Value) -> Option<Value>,
     ) -> Value {
-        let Value::Object(mut outer) = check else {
+        let Value::Object(mut outer) = self.look(&check) else {
             // `Partial<Order>`, with `Order` already on the list.
             return if check == json!("any") { check } else { self.unknown(name) };
         };
@@ -558,44 +690,73 @@ impl Reader<'_, '_> {
         };
         let fields: Map<String, Value> = fields
             .into_iter()
-            .filter_map(|(key, check)| change(&key, check).map(|c| (key, c)))
+            .filter_map(|(key, check)| {
+                // `Required` takes `undefined` out of the field's own check.
+                let check = if name == "Required" { self.look(&check) } else { check };
+                change(&key, check).map(|c| (key, c))
+            })
             .collect();
         json!({ "object": fields })
     }
 
-    /// `A & B`, and an interface with what it extends.
-    fn all_of(&mut self, mut parts: Vec<Value>) -> Value {
+    /// `A & B` (`deep`), and an interface with what it extends.
+    fn all_of(&mut self, mut parts: Vec<Value>, deep: bool) -> Value {
         if parts.len() == 1 {
             return parts.remove(0);
         }
         let mut all = Map::new();
         for part in parts {
+            let part = self.look(&part);
             let Some(fields) = part.get("object").and_then(Value::as_object) else {
                 return if part == json!("any") { part } else { self.unknown("a type made with &") };
             };
             for (key, check) in fields {
-                // The later one is the narrower one, or TypeScript would complain.
-                all.insert(key.clone(), check.clone());
+                let check = match all.remove(key) {
+                    Some(before) if deep => self.both(before, check.clone()),
+                    _ => check.clone(),
+                };
+                all.insert(key.clone(), check);
             }
         }
         json!({ "object": all })
     }
 
+    /// One field that both sides of `&` declare: it has what either says.
+    fn both(&mut self, a: Value, b: Value) -> Value {
+        if a == b {
+            return a;
+        }
+        let (a, b) = (self.look(&a), self.look(&b));
+        if a == b || b == json!("any") {
+            return b;
+        }
+        if a == json!("any") {
+            return a;
+        }
+        if a.get("object").is_some() && b.get("object").is_some() {
+            return self.all_of(vec![a, b], true);
+        }
+        if let (Some(x), Some(y)) = (a.get("array"), b.get("array")) {
+            return json!({ "array": self.both(x.clone(), y.clone()) });
+        }
+        self.unknown("a type made with &")
+    }
+
     fn enumeration(&mut self, e: &TsEnumDecl) -> Value {
-        let mut next = Some(0.0);
         let mut options = vec![];
         for m in &e.members {
-            let value = match m.init.as_deref() {
-                None => next.map(number),
-                Some(Expr::Lit(Lit::Str(s))) => Some(json!(str_value(s))),
-                Some(Expr::Lit(Lit::Num(n))) => Some(number(n.value)),
-                Some(_) => None,
+            let option = match m.init.as_deref() {
+                Some(Expr::Lit(Lit::Str(s))) => json!({ "literal": str_value(s) }),
+                Some(Expr::Tpl(_)) => return self.unknown(e.id.sym.as_ref()),
+                // A number, counted or worked out. Any number fits a number enum:
+                // `Flags.A | Flags.B` is none of its members.
+                _ => json!("number"),
             };
-            let Some(value) = value else { return self.unknown(e.id.sym.as_ref()) };
-            next = value.as_f64().map(|v| v + 1.0);
-            options.push(json!({ "literal": value }));
+            if !options.contains(&option) {
+                options.push(option);
+            }
         }
-        json!({ "union": options })
+        if options.len() == 1 { options.remove(0) } else { json!({ "union": options }) }
     }
 
     fn members(&mut self, members: &[TsTypeElement]) -> Value {

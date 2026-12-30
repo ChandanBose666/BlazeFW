@@ -685,6 +685,155 @@ export async function f(a: Order, b: string)"#;
 }
 
 #[test]
+fn the_same_files_give_the_same_checks_every_time() {
+    let files: &[(&str, &str, &[(&str, &str)])] = &[
+        ("types.ts", "export * from './tree'; export * from './a'; export * from './b';", &[("./tree", "tree.ts"), ("./a", "a.ts"), ("./b", "b.ts")]),
+        ("tree.ts", "import type { Tag } from './tag';\nexport interface Tree { v: string; tag?: Tag; kids: Tree[] }", &[("./tag", "tag.ts")]),
+        ("tag.ts", "export interface Tag { t: string; sub?: Tag[] }", &[]),
+        ("a.ts", "export type A = 1", &[]),
+        ("b.ts", "export type B = 2", &[]),
+    ];
+    let run = || {
+        let r = params_with("import type { Tree } from './types';\nexport async function f(t: Tree, u: Tree[])", files);
+        serde_json::json!(r.rpc).to_string()
+    };
+    let first = run();
+    assert!(first.contains(r#""ref":"Tree""#) && first.contains(r#""ref":"Tag""#), "{first}");
+    // The server build compares this text with what the browser build wrote down.
+    for _ in 0..30 {
+        assert_eq!(run(), first);
+    }
+}
+
+#[test]
+fn models_that_link_to_each_other_are_read_once() {
+    use serde_json::json;
+    let models: String = (0..30)
+        .map(|i| {
+            let links: String = (1..=5).map(|k| format!(" r{k}?: M{}[];", (i + k) % 30)).collect();
+            format!("interface M{i} {{ id: string;{links} }}\n")
+        })
+        .collect();
+    let started = std::time::Instant::now();
+    let p = params(&format!("{models}export async function f(a: M0, b: Partial<M3>)"));
+    assert!(started.elapsed().as_millis() < 1000, "{:?}", started.elapsed());
+    let size = json!(p).to_string().len();
+    assert!(size < 100_000, "{size}");
+    assert!(p.iter().all(|p| p.unchecked.is_empty()));
+    assert_eq!(p[0].defs.len(), 30);
+    assert_eq!(p[0].defs["M7"]["object"]["r1"], json!({ "union": [{ "array": { "ref": "M8" } }, "undefined"] }));
+
+    // What takes a type apart has to look through a name that is used twice.
+    let p = params(
+        r#"
+interface User { id: string; name: string; about: { city: string; street: string; postcode: string; country: string } }
+type Tags = Array<'a-rather-long-tag' | 'another-rather-long-tag' | 'and-a-third-one-to-be-sure'>;
+type Keys = 'id' | 'name' | 'about-which-is-long-enough-to-be-referred-to-by-name-and-not-written-out';
+interface Admin extends User { level: number }
+export async function f(u: User, a: Partial<User>, b: Pick<User, 'id'>, c: Omit<User, 'about'>, d: Required<User>,
+    e: User & { extra: boolean }, g: Admin, h: Tags, i: [number, ...Tags], j: Keys, k: Pick<User, Keys>)"#,
+    );
+    let about = json!({ "object": { "city": "string", "street": "string", "postcode": "string", "country": "string" } });
+    let user = json!({ "object": { "id": "string", "name": "string", "about": about } });
+    let opt = |c: serde_json::Value| json!({ "union": [c, "undefined"] });
+    let tag = json!({ "union": [{ "literal": "a-rather-long-tag" }, { "literal": "another-rather-long-tag" }, { "literal": "and-a-third-one-to-be-sure" }] });
+    let checks: Vec<_> = p.iter().map(|p| p.check.clone()).collect();
+    assert_eq!(checks[..9], [
+        user.clone(),
+        json!({ "object": { "id": opt(json!("string")), "name": opt(json!("string")), "about": opt(about.clone()) } }),
+        json!({ "object": { "id": "string" } }),
+        json!({ "object": { "id": "string", "name": "string" } }),
+        user.clone(),
+        json!({ "object": { "id": "string", "name": "string", "about": about, "extra": "boolean" } }),
+        json!({ "object": { "id": "string", "name": "string", "about": about, "level": "number" } }),
+        json!({ "array": tag }),
+        json!({ "tuple": ["number"], "rest": tag }),
+    ]);
+    assert_eq!(checks[10], json!({ "object": { "id": "string", "name": "string" } }));
+    assert!(p.iter().all(|p| p.unchecked.is_empty()), "{p:?}");
+    // A type that is used twice in one parameter is written down once.
+    let p = params("interface Line { sku: string; quantity: number; price: number; note?: string; gift: boolean }\nexport async function f(o: { first: Line; rest: Line[] })");
+    assert_eq!(p[0].check, json!({ "object": { "first": { "ref": "Line" }, "rest": { "array": { "ref": "Line" } } } }));
+    assert_eq!(p[0].defs["Line"]["object"]["sku"], json!("string"));
+}
+
+#[test]
+fn a_type_that_a_file_keeps_to_itself_is_not_taken_for_an_exported_one() {
+    use serde_json::json;
+    let r = params_with(
+        "import type { Options, Hidden, Ambient, Listed, Unlisted } from './types';\nexport async function f(o: Options, h: Hidden, a: Ambient, l: Listed, u: Unlisted)",
+        &[
+            ("types.ts", "export * from './order'; export * from './product'; export * from './ambient.d.ts'; export * from './listed.d.ts';",
+                &[("./order", "order.ts"), ("./product", "product.ts"), ("./ambient.d.ts", "ambient.d.ts"), ("./listed.d.ts", "listed.d.ts")]),
+            ("order.ts", "interface Options { gift: boolean }\ninterface Hidden { h: 1 }\nexport type Order = { options: Options }", &[]),
+            ("product.ts", "export interface Options { colour: string }", &[]),
+            // Without `export {}`, a .d.ts exports all it declares.
+            ("ambient.d.ts", "interface Ambient { a: string }", &[]),
+            ("listed.d.ts", "interface Listed { l: string }\ninterface Unlisted { u: string }\nexport { Listed };", &[]),
+        ],
+    );
+    let p = &r.rpc[0].params;
+    let checks: Vec<_> = p.iter().map(|p| p.check.clone()).collect();
+    assert_eq!(checks, [
+        json!({ "object": { "colour": "string" } }),
+        json!("any"),
+        json!({ "object": { "a": "string" } }),
+        json!({ "object": { "l": "string" } }),
+        json!("any"),
+    ]);
+    assert_eq!(p[1].unchecked, ["Hidden"]);
+    assert_eq!(p[4].unchecked, ["Unlisted"]);
+}
+
+#[test]
+fn where_typescript_lets_more_through_than_the_text_says_the_check_gives_way() {
+    use serde_json::json;
+    let p = params(
+        r#"
+interface Empty {}
+type Box<T = {}> = { value: T };
+enum Flags { A = 1, B = 2, C = 1 << 2 }
+enum Mixed { On = 'on', Count = 3 }
+class Account { id = ''; secret = '' }
+interface Account { name: string }
+type Item = { mine: true };
+export async function f<Item, Other>(
+    a: { user: { id: string }; tags: { a: string }[] } & { user: { name: string }; tags: { b: number }[] },
+    b: {}, c: Empty, d: Box, e: Flags, g: Mixed, h: Account, i: Item, j: Other[],
+    k: Record<'a' | 'b', number>, l: Record<string, number>, m: Record<Mixed, number>, n: `id-${string}`,
+    o: { a: string } & { a: number }, q: Partial<Record<'x', string>>)"#,
+    );
+    let checks: Vec<_> = p.iter().map(|p| p.check.clone()).collect();
+    assert_eq!(checks, [
+        json!({ "object": {
+            "user": { "object": { "id": "string", "name": "string" } },
+            "tags": { "array": { "object": { "a": "string", "b": "number" } } },
+        } }),
+        json!("any"),
+        json!("any"),
+        json!({ "object": { "value": "any" } }),
+        json!("number"),
+        json!({ "union": [{ "literal": "on" }, "number"] }),
+        json!("any"),
+        json!("any"),
+        json!({ "array": "any" }),
+        json!({ "object": { "a": "number", "b": "number" } }),
+        json!({ "record": "number" }),
+        json!({ "record": "number" }),
+        json!("string"),
+        json!({ "object": { "a": "any" } }),
+        json!({ "object": { "x": { "union": ["string", "undefined"] } } }),
+    ]);
+    let unchecked: Vec<_> = p.iter().map(|p| p.unchecked.join(",")).collect();
+    assert_eq!(unchecked, [
+        "", "{}", "Empty", "{}", "", "", "Account", "Item", "Other", "", "",
+        "Record with keys the compiler can't list (any key passes)",
+        "a template literal type (any text passes)",
+        "a type made with &", "",
+    ]);
+}
+
+#[test]
 fn interfaces_of_one_name_are_one_type() {
     let p = params(
         r#"
@@ -713,7 +862,7 @@ export async function f(a: Box<number>, b: Page<string>, c: Pair<'x'>, d: [numbe
     let opt = |c: serde_json::Value| json!({ "union": [c, "undefined"] });
     let checks: Vec<_> = p.iter().map(|p| p.check.clone()).collect();
     let tree = json!({ "object": { "value": "string", "kids": { "array": { "ref": "Tree" } } } });
-    let list = json!({ "object": { "head": "number", "tail": opt(json!({ "ref": "List:0[\"number\"]" })) } });
+    let list = json!({ "object": { "head": "number", "tail": opt(json!({ "ref": "List" })) } });
     let json_type = json!({ "union": ["string", "number", { "array": { "ref": "Json" } }, { "record": { "ref": "Json" } }] });
     assert_eq!(checks[..10], [
         json!({ "object": { "value": "number" } }),
@@ -721,6 +870,7 @@ export async function f(a: Box<number>, b: Page<string>, c: Pair<'x'>, d: [numbe
         json!({ "object": { "value": { "object": { "value": { "literal": "x" } } } } }),
         json!({ "tuple": ["number", "string"] }),
         json!({ "tuple": ["number", opt(json!("string"))], "rest": "string" }),
+        // Short enough to be written out; what it contains is referred to.
         tree.clone(),
         list.clone(),
         json_type.clone(),
@@ -728,7 +878,7 @@ export async function f(a: Box<number>, b: Page<string>, c: Pair<'x'>, d: [numbe
         json!({ "tuple": [tree] }),
     ]);
     assert_eq!(json!(p[5].defs), json!({ "Tree": tree }));
-    assert_eq!(json!(p[6].defs), json!({ "List:0[\"number\"]": list }));
+    assert_eq!(json!(p[6].defs), json!({ "List": list }));
     assert_eq!(json!(p[7].defs), json!({ "Json": json_type }));
     assert!(p[0].defs.is_empty());
     // Partial only changes the outer fields.
@@ -793,7 +943,8 @@ export async function f(a: Partial<Omit<User, Keys>>, b: Pick<User, 'id'> & { no
         json!({ "object": { "id": "number", "note": "string" } }),
         json!({ "object": { "id": "number", "name": "string", "role": role, "bio": opt("string"), "since": "number", "desk": "string" } }),
         json!({ "object": { "bio": "string" } }),
-        json!({ "union": [lit(json!(0)), lit(json!(5)), lit(json!(6))] }),
+        // Any number fits a number enum: `Size.S | Size.M` is none of its members.
+        json!("number"),
         json!({ "union": [lit(json!("on")), lit(json!("off"))] }),
         json!({ "object": { "since": opt("number") } }),
         json!("any"),

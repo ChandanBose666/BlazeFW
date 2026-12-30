@@ -166,7 +166,12 @@ fn server_functions_export(rpc: &[RpcFunction]) -> String {
 
 /// Wire names for a parameter list. Default values stay on the server: an
 /// omitted argument is left out of the JSON, so the real function fills it in.
-fn rpc_params<'a>(pats: impl Iterator<Item = &'a Pat>, types: &Types) -> Vec<RpcParam> {
+fn rpc_params<'a>(
+    pats: impl Iterator<Item = &'a Pat>,
+    own: Option<&TsTypeParamDecl>,
+    types: &Types,
+) -> Vec<RpcParam> {
+    let own: Vec<String> = own.map_or(vec![], |d| d.params.iter().map(|p| p.name.sym.to_string()).collect());
     fn ident_name(pat: &Pat) -> Option<String> {
         match pat {
             Pat::Ident(b) => Some(b.id.sym.to_string()),
@@ -194,7 +199,7 @@ fn rpc_params<'a>(pats: impl Iterator<Item = &'a Pat>, types: &Types) -> Vec<Rpc
             };
             let (check, defs, unchecked) = match from_default {
                 Some(check) => (check, Default::default(), vec![]),
-                None => types.check(ty),
+                None => types.check(ty, &own),
             };
             RpcParam {
                 name: ident_name(pat).unwrap_or_else(|| format!("arg{i}")),
@@ -246,7 +251,7 @@ impl Stubber<'_> {
 
 impl VisitMut for Stubber<'_> {
     fn visit_mut_function(&mut self, f: &mut Function) {
-        let (params, body) = self.stub(rpc_params(f.params.iter().map(|p| &p.pat), self.types));
+        let (params, body) = self.stub(rpc_params(f.params.iter().map(|p| &p.pat), f.type_params.as_deref(), self.types));
         f.params = params
             .into_iter()
             .map(|pat| Param { span: DUMMY_SP, decorators: vec![], pat })
@@ -259,7 +264,7 @@ impl VisitMut for Stubber<'_> {
     }
 
     fn visit_mut_arrow_expr(&mut self, a: &mut ArrowExpr) {
-        let (params, body) = self.stub(rpc_params(a.params.iter(), self.types));
+        let (params, body) = self.stub(rpc_params(a.params.iter(), a.type_params.as_deref(), self.types));
         a.params = params;
         a.is_async = true;
         a.return_type = None;

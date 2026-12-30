@@ -103,7 +103,7 @@ npm dist-tag add create-blazefw@0.2.7 latest
 ### 6. Tag
 
 ```bash
-git tag -a v0.5.0 -m "Release compiler 0.5.0, server 0.3.0, vite-plugin 0.5.0, create-blazefw 0.2.7"
+git tag -a v0.5.0 <merge commit> -m "Release compiler 0.5.0, server 0.3.0, vite-plugin 0.5.0, create-blazefw 0.2.7"
 git push origin v0.5.0
 ```
 

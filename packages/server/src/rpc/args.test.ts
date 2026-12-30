@@ -54,6 +54,27 @@ describe("prepareArgs", () => {
     expect((record as { admin?: boolean }).admin).toBeUndefined();
   });
 
+  it("keeps what any fitting option of a union declares, at every level", () => {
+    const id: Check = { object: { id: "string" } };
+    const noted: Check = { object: { id: "string", note: "string" } };
+    expect(one({ union: [{ object: { a: "string" } }, { object: { b: "string" } }] }, { a: "1", b: "2", c: "3" })).toEqual({ a: "1", b: "2" });
+    const nested: Check = { union: [{ object: { item: id } }, { object: { item: noted } }] };
+    expect(one(nested, { item: { id: "1", note: "n", role: "admin" } })).toEqual({ item: { id: "1", note: "n" } });
+    const listed: Check = { union: [{ array: id }, { array: noted }] };
+    expect(one(listed, [{ id: "1", note: "n", role: "admin" }, { id: "2", note: "m" }])).toEqual([{ id: "1", note: "n" }, { id: "2", note: "m" }]);
+    // An option that doesn't fit adds nothing.
+    expect(one({ union: [id, { object: { id: "number", secret: "string" } }] }, { id: "1", secret: "s" })).toEqual({ id: "1" });
+    const proto = one({ union: [{ record: "any" }, { object: { a: "string" } }] }, JSON.parse('{"a":"1","__proto__":{"admin":true}}'));
+    expect((proto as { admin?: boolean }).admin).toBeUndefined();
+  });
+
+  it("takes null in a list for a part that was left out", () => {
+    // What `["a", undefined]` looks like after JSON.
+    expect(one({ array: optional("string") }, ["a", null])).toEqual(["a", undefined]);
+    expect(one({ array: "string" }, ["a", null])).toBe("x[1] must be a string");
+    expect(one({ array: { union: ["string", "null"] } }, ["a", null])).toEqual(["a", null]);
+  });
+
   it("checks lists of a fixed shape", () => {
     const pair: Check = { tuple: ["number", "string"] };
     expect(one(pair, [1, "a"])).toEqual([1, "a"]);

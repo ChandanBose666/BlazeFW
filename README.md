@@ -141,11 +141,22 @@ aliases, a package's `.d.ts`), with `Partial`, `Required`, `Pick`, `Omit`,
 `Record`, `extends`, `&`, enums, generics such as `Page<Order>`, tuples, and types
 that contain themselves.
 
-What it can't read is passed on unchecked: `Date`, `Map`, `Set`, mapped and
-conditional types, inferred types such as `z.infer<typeof schema>`, and a
-package whose types are in `@types/...` or behind a subpath of its `exports`.
-The server build lists those arguments. With `blazefw({ uncheckedArgs: 'error' })`
-they stop the build instead.
+What it can't read is passed on unchecked: `Date`, `Map`, `Set`, `{}` and empty
+interfaces, mapped and conditional types, inferred types such as
+`z.infer<typeof schema>`, a function's own type parameters, an interface that
+shares its name with a class, and a package whose types can't be found (it looks
+next to the package's JavaScript, at `types` and `exports` in its `package.json`,
+and in `@types/...`). The server build lists those arguments. With
+`blazefw({ uncheckedArgs: 'error' })` they stop the build instead.
+
+Where TypeScript lets more through than the text of a type says, so does the
+check: any number fits a number enum, and a value that fits several options of a
+union keeps what any of them declares. A template literal type is checked as
+text only, and the build says so.
+
+One thing it can't see at all: a type that another file adds to with
+`declare module './types' { interface User { role: string } }`. That `role` is
+dropped from a call. Write such a property into the type itself.
 
 Arguments and answers travel as JSON, whatever TypeScript says: a `Date` arrives as
 a string, a `Map` or `Set` as `{}`, `undefined` and `NaN` as `null`, and a `bigint`

@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { inspect } from "node:util";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import type { Plugin, ResolvedConfig, Rollup } from "vite";
+import { normalizePath, type Plugin, type ResolvedConfig, type Rollup } from "vite";
 
 type PluginContext = Rollup.PluginContext;
 import { sliceSource, type RpcFunction, type SliceResult, type TypeSources } from "./bridge.js";
@@ -152,7 +152,8 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
   // Sliced result per file. The source is kept with it because other plugins
   // hand the browser and server builds different code (React's refresh hooks).
   // And the files its parameter types come from, as they were then.
-  const cache = new Map<string, { source: string; sliced: SliceResult; types: TypeSources }>();
+  // `complete`: every import that those types need was found.
+  const cache = new Map<string, { source: string; sliced: SliceResult; types: TypeSources; complete: boolean }>();
 
   // The ordinary files each .blazefw file's split depends on.
   const helpersOf = new Map<string, string[]>();
@@ -214,13 +215,14 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
     // on every module graph re-evaluation within the same build).
     let entry = cache.get(file);
     const typesNow = entry && reread(entry.types);
-    if (!entry || entry.source !== JSON.stringify([code, known, typesNow])) {
-      const { sliced, types } = await sliceWithTypes(
+    // A file that wasn't there may be there now, so such a result isn't kept.
+    if (!entry?.complete || entry.source !== JSON.stringify([code, known, typesNow])) {
+      const { sliced, types, complete } = await sliceWithTypes(
         file,
         (t) => sliceSource(code, known, t),
         async (source, importer) => (await resolveOwn(source, importer)) ?? (await withPlugins(source, importer)),
       );
-      entry = { source: JSON.stringify([code, known, types]), sliced, types };
+      entry = { source: JSON.stringify([code, known, types]), sliced, types, complete };
       cache.set(file, entry);
       registerEndpoints(file, entry.sliced.rpc);
       browserFunctions.set(file, entry.sliced.browser_functions);
@@ -344,6 +346,21 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
     // Names this app doesn't define fall through, so a `server.proxy` entry for
     // a separate @blazefw/server keeps working.
     configureServer(server) {
+      // Vite tells plugins about edits only. A types file that appears, goes or
+      // moves changes what calls are checked against just the same.
+      const splitAgain = (path: string, gone: boolean) => {
+        const file = normalizePath(path);
+        for (const [user, entry] of cache) {
+          if (gone ? !helpersOf.get(user)?.includes(file) : entry.complete) continue;
+          for (const m of server.moduleGraph.getModulesByFile(user) ?? []) {
+            server.moduleGraph.invalidateModule(m);
+            void server.transformRequest(m.url).catch(() => {});
+          }
+        }
+      };
+      server.watcher.on("add", (path) => splitAgain(path, false));
+      server.watcher.on("unlink", (path) => splitAgain(path, true));
+
       type Middleware = (req: IncomingMessage, res: ServerResponse, next: () => void) => void;
       let checkHost: Middleware = (_req, _res, next) => next();
       server.middlewares.use(async (req, res, next) => {
