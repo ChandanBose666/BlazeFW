@@ -34,8 +34,8 @@ importers:
         specifier: npm:@blazefw/compiler@0.4.0
         version: 0.4.0
       '@blazefw/vite-plugin':
-        specifier: npm:@blazefw/vite-plugin@0.4.0
-        version: 0.4.0
+        specifier: npm:@blazefw/vite-plugin@0.4.1
+        version: 0.4.1
       '@types/node':
         specifier: ^22.0.0
         version: 22.19.15
@@ -590,8 +590,8 @@ packages:
   '@blazefw/server@0.2.1':
     resolution: {integrity: sha512-NNw0l0VuHAF4m8nSlcjshILgdVAJccqpXk2Mv2fBduiT5o6jG7M68qXYk2eEyKelUmFru3WDZwMoRG8oQVEXow==}
 
-  '@blazefw/vite-plugin@0.4.0':
-    resolution: {integrity: sha512-3pBP58ufTA2YL9N4tW3OVvXfyvrtR8pP1eyWonjWaVAZeDj7A/Y4TLQzHvdBmExS725BUE6ci3wvhe78IOomPw==}
+  '@blazefw/vite-plugin@0.4.1':
+    resolution: {integrity: sha512-tc5lK7jBQjz0IQSJJvx+UL8e0oMf2GZRc9K/Dnk38WxLf14UttEkvczcFVbE+nZQ6lc4cTIVtJIML2311ZHOhw==}
 
   '@clack/core@0.4.1':
     resolution: {integrity: sha512-Pxhij4UXg8KSr7rPek6Zowm+5M22rbd2g1nfojHJkxp5YkFqiZ2+YLEM/XGVIzvGOcM0nqjIFxrpDwWRZYWYjA==}
@@ -3678,7 +3678,7 @@ snapshots:
       '@hono/node-server': 2.0.4(hono@4.12.25)
       hono: 4.12.25
 
-  '@blazefw/vite-plugin@0.4.0':
+  '@blazefw/vite-plugin@0.4.1':
     dependencies:
       '@blazefw/compiler': 0.4.0
       '@blazefw/server': 0.2.1
