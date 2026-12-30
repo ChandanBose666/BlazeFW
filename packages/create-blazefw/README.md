@@ -15,6 +15,8 @@ pnpm dlx create-blazefw my-app
 yarn dlx create-blazefw my-app
 ```
 
+A new project uses Vite 8, which needs Node 20.19 or newer, or 22.12 or newer.
+
 ## Interactive setup
 
 It asks for a project name (unless you gave one), the pillars and a package manager:
@@ -122,7 +124,7 @@ If you prefer to wire things up manually:
 ```bash
 # Minimal web app
 npm install @blazefw/primitives @blazefw/web @blazefw/server react react-dom
-npm install -D @blazefw/compiler @blazefw/vite-plugin @vitejs/plugin-react@4 vite@5
+npm install -D @blazefw/compiler @blazefw/vite-plugin @vitejs/plugin-react@6 vite@8
 
 # Add sync
 npm install @blazefw/core @blazefw/crdt

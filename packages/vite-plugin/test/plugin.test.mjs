@@ -9,7 +9,7 @@ import { request } from "node:http";
 import { dirname, join } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { build, createLogger, createServer } from "vite";
+import { build, createLogger, createServer, resolveConfig } from "vite";
 import { blazefw } from "../dist/index.js";
 import { SERVER_MODULES, isServerModule } from "../dist/server-modules.js";
 
@@ -94,6 +94,16 @@ test("dev doesn't serve the documents of the sync server, whatever the app's own
       await dev.close();
     }
   }
+});
+
+test("dev still refuses everything that Vite refuses by itself", async () => {
+  const denied = async (plugins) => {
+    const { root } = app({ "main.tsx": "1;" });
+    return (await resolveConfig({ root, configFile: false, logLevel: "silent", plugins }, "serve")).server.fs.deny;
+  };
+  const [without, within] = [await denied([]), await denied([blazefw({ sync: false, inspector: false })])];
+  assert.ok(without.length > 0);
+  assert.deepEqual(without.filter((pattern) => !within.includes(pattern)), []);
 });
 
 test("an edited .blazefw file reloads the page once, with the new code", async () => {

@@ -92,8 +92,13 @@ function definedConstants(define: Record<string, unknown> | undefined) {
   };
 }
 
-/** What Vite's dev server doesn't serve. An app that has its own list loses these. */
-const VITE_DENIES = [".env", ".env.*", "*.{crt,pem}", "**/.git/**"];
+/**
+ * What Vite's dev server doesn't serve. An app that has its own list loses these.
+ * Vite 8's list, which is longer than the older ones; a test compares the two.
+ */
+const VITE_DENIES = [
+  ".env", ".env.*", "*.{crt,pem,key,p12,pfx,cer,der}", ".npmrc", ".yarnrc.yml", "**/.git/**",
+];
 /** Where @blazefw/sync-server keeps documents, with the files SQLite puts next to it. */
 const SYNC_FILES = "sync.db*";
 
@@ -222,9 +227,19 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
       : js;
   }
 
+  /** `slice`, whose errors say which file they are about. Vite 8 doesn't add that itself. */
+  async function sliceNamed(ctx: PluginContext, code: string, id: string, isSSR: boolean) {
+    try {
+      return await slice(ctx, code, id, isSSR);
+    } catch (cause) {
+      const error = cause instanceof Error ? cause : new Error(String(cause));
+      return ctx.error(Object.assign(error, { id: id.split("?")[0]! }));
+    }
+  }
+
   const plugin = {
     name: "blazefw-compiler",
-    // Run before Vite's esbuild step. After it the JSX and types are gone, and
+    // Run before Vite compiles TypeScript. After that the JSX and types are gone, and
     // the compiler needs both to tell a component from a server function.
     enforce: "pre",
 
@@ -275,7 +290,7 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
         const file = id.split("?")[0]!;
         if (!existsSync(file)) return null;
         const isSSR = options?.ssr ?? false;
-        const code = await slice(this, await readFile(file, "utf8"), id, isSSR);
+        const code = await sliceNamed(this, await readFile(file, "utf8"), id, isSSR);
         loaded.add(`${isSSR}:${id}`);
         return code;
       }
@@ -300,7 +315,7 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
       server.middlewares.use(async (req, res, next) => {
         const endpoint = endpoints.get(endpointName(req.url) ?? "");
         if (!endpoint) return next();
-        // Vite refuses unknown hosts, but only after the plugins have had their turn.
+        // Vite 5 and 6 refuse unknown hosts only after the plugins have had their turn.
         let allowed = false;
         checkHost(req, res, () => { allowed = true; });
         if (!allowed) return;
@@ -463,7 +478,7 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
       if (isSliced(id)) {
         // Another plugin's `load` came first, or there is no file on disk.
         if (loaded.has(`${isSSR}:${id}`)) return null;
-        return { code: await slice(this, code, id, isSSR), map: null };
+        return { code: await sliceNamed(this, code, id, isSSR), map: null };
       }
 
       const file = id.split("?")[0]!;
