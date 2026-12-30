@@ -87,6 +87,8 @@ const isObject = (v: unknown): v is Record<string, unknown> =>
  * `{ a: string } | { b: string }`, so neither may be dropped.
  */
 function merge(a: unknown, b: unknown): unknown {
+  // What both options passed on untouched, however deep it goes.
+  if (a === b) return a;
   if (Array.isArray(a) && Array.isArray(b)) return a.map((item, i) => merge(item, b[i]));
   if (!isObject(a) || !isObject(b)) return a;
   // Not `out[key] = ...`: a property called `__proto__` would be something else.

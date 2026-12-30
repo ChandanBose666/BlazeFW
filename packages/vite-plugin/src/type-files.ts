@@ -175,5 +175,7 @@ export async function sliceWithTypes(
     }
     sliced = await compile(types);
   }
+  // Out of rounds with imports still to follow.
+  if ((sliced.wanted_types ?? []).some((w) => !tried.has(JSON.stringify(w)))) complete = false;
   return { sliced, types, complete };
 }

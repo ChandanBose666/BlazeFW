@@ -358,7 +358,12 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
           }
         }
       };
-      server.watcher.on("add", (path) => splitAgain(path, false));
+      // Once for a burst of new files (a checkout, a code generator): each split runs the compiler.
+      let added: ReturnType<typeof setTimeout> | undefined;
+      server.watcher.on("add", (path) => {
+        clearTimeout(added);
+        added = setTimeout(() => splitAgain(path, false), 100);
+      });
       server.watcher.on("unlink", (path) => splitAgain(path, true));
 
       type Middleware = (req: IncomingMessage, res: ServerResponse, next: () => void) => void;

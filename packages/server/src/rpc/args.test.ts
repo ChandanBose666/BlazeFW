@@ -68,6 +68,13 @@ describe("prepareArgs", () => {
     expect((proto as { admin?: boolean }).admin).toBeUndefined();
   });
 
+  it("doesn't walk through what two options of a union both leave alone", () => {
+    const deep = JSON.parse("[".repeat(20000) + "]".repeat(20000));
+    const out = one({ union: ["any", { array: "any" }] }, deep) as unknown[];
+    // Not `toEqual`: comparing would walk all of it.
+    expect(out.length === 1 && out[0] === deep[0]).toBe(true);
+  });
+
   it("takes null in a list for a part that was left out", () => {
     // What `["a", undefined]` looks like after JSON.
     expect(one({ array: optional("string") }, ["a", null])).toEqual(["a", undefined]);

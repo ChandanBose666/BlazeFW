@@ -224,12 +224,25 @@ impl<'a> Types<'a> {
 
     /// A name as `file` may use it. `Err`: imported, from a file that isn't there.
     fn find(&self, file: usize, name: &str) -> Result<Option<Found<'a>>, ()> {
+        self.find_once(file, name, &mut HashSet::new())
+    }
+
+    /// `seen`: files that import a name from each other and export it again end there.
+    fn find_once(
+        &self,
+        file: usize,
+        name: &str,
+        seen: &mut HashSet<(usize, String)>,
+    ) -> Result<Option<Found<'a>>, ()> {
         let f = &self.files[file];
         if let Some(locals) = f.decls.get(name) {
             return Ok(Some((file, locals.clone())));
         }
         match f.imports.get(name) {
-            Some((source, Some(imported))) => self.exported(file, source, imported),
+            Some((source, Some(imported))) => {
+                let target = self.target(file, source).ok_or(())?;
+                self.export_of(target, imported, seen)
+            }
             _ => Ok(None),
         }
     }
@@ -259,7 +272,7 @@ impl<'a> Types<'a> {
         }
         let f = &self.files[file];
         match f.exports.get(name) {
-            Some(Export::Local(local)) => return self.find(file, local),
+            Some(Export::Local(local)) => return self.find_once(file, local, seen),
             Some(Export::From(source, orig)) => {
                 let target = self.target(file, source).ok_or(())?;
                 return self.export_of(target, orig, seen);
@@ -294,6 +307,7 @@ impl<'a> Types<'a> {
             done: HashMap::new(),
             names: vec![],
             unknown: vec![],
+            anding: 0,
         };
         let check = match ty {
             Some(ty) => reader.read(ty),
@@ -347,6 +361,8 @@ struct Reader<'a, 'b> {
     /// order they were first referred to, which is the same on every run.
     names: Vec<(String, String)>,
     unknown: Vec<String>,
+    /// How deep `both` is: two types that contain themselves would go on for ever.
+    anding: usize,
 }
 
 /// The check, with each `ref` that `swap` has an answer for replaced by it.
@@ -461,7 +477,9 @@ impl Reader<'_, '_> {
     /// The check that a `ref` stands for, as far as it is read already.
     fn look(&self, check: &Value) -> Value {
         let mut check = check.clone();
-        while let Some(name) = check.get("ref").and_then(Value::as_str) {
+        // `type A = B; type B = A` points at itself: no more steps than there are names.
+        for _ in 0..=self.names.len() {
+            let Some(name) = check.get("ref").and_then(Value::as_str) else { break };
             let key = self.names.iter().find(|(_, known)| known == name).map(|(key, _)| key);
             match key.and_then(|key| self.done.get(key)) {
                 Some(found) => check = found.clone(),
@@ -579,6 +597,15 @@ impl Reader<'_, '_> {
         (file, locals): Found<'_>,
         args: Option<&TsTypeParamInstantiation>,
     ) -> Value {
+        // The name it was declared with: `import { User as Account }` must not
+        // be taken for the `Account` of the file that `User` is in.
+        let name = match locals.first() {
+            Some(Local::Alias(a)) => a.id.sym.to_string(),
+            Some(Local::Interface(i)) => i.id.sym.to_string(),
+            Some(Local::Enum(e)) => e.id.sym.to_string(),
+            _ => name.to_string(),
+        };
+        let name = name.as_str();
         // The arguments are written where the type is used, so they are read there.
         let args: Vec<Value> = args.map_or(vec![], |p| p.params.iter().map(|a| self.read(a)).collect());
         let key = format!("{file}:{name}:{}", json!(args));
@@ -787,6 +814,16 @@ impl Reader<'_, '_> {
         if a == b {
             return a;
         }
+        if self.anding >= MAX_GENERIC_DEPTH {
+            return self.unknown("a type made with &");
+        }
+        self.anding += 1;
+        let check = self.both_of(a, b);
+        self.anding -= 1;
+        check
+    }
+
+    fn both_of(&mut self, a: Value, b: Value) -> Value {
         let (a, b) = (self.look(&a), self.look(&b));
         if a == b || b == json!("any") {
             return b;

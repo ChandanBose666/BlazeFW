@@ -871,6 +871,36 @@ fn a_declaration_file_that_exports_from_elsewhere_keeps_the_rest_to_itself() {
 }
 
 #[test]
+fn a_renamed_import_is_not_taken_for_another_type_of_that_name() {
+    use serde_json::json;
+    let r = params_with(
+        "import type { User as Account } from './types';\nexport async function f(a: Account)",
+        &[("types.ts", "export interface User { id: string; account: Account }\ninterface Account { plan: 'free' | 'pro' }", &[])],
+    );
+    let p = &r.rpc[0].params[0];
+    let plan = json!({ "union": [{ "literal": "free" }, { "literal": "pro" }] });
+    assert_eq!(p.check, json!({ "object": { "id": "string", "account": { "object": { "plan": plan } } } }));
+    assert!(p.defs.is_empty() && p.unchecked.is_empty());
+}
+
+#[test]
+fn types_that_go_round_in_a_circle_end() {
+    // Two types that contain themselves, put together.
+    let p = params("type Tree = { kids: Tree[]; id: string };\ntype Extra = { kids: Extra[]; meta: string };\nexport async function f(x: Tree & Extra)");
+    assert_eq!(p[0].unchecked, ["a type made with &"]);
+    // Not TypeScript, but what a file looks like halfway through an edit.
+    params("type A = B;\ntype B = A;\nexport async function f(x: Partial<A>)");
+    let r = params_with(
+        "import type { X } from './types';\nexport async function f(a: X)",
+        &[
+            ("types.ts", "import { X } from './b'; export { X };", &[("./b", "b.ts")]),
+            ("b.ts", "import { X } from './types'; export { X };", &[("./types", "types.ts")]),
+        ],
+    );
+    assert_eq!(r.rpc[0].params[0].unchecked, ["X"]);
+}
+
+#[test]
 fn where_typescript_lets_more_through_than_the_text_says_the_check_gives_way() {
     use serde_json::json;
     let p = params(
