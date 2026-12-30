@@ -34,11 +34,13 @@ async function load() {
  * @param {string} source  Raw source code of the .blazefw.tsx file
  * @param {{ source: string, names: string[] | null }[]} [serverImports]
  *   Imports known to lead to server code; `names: null` means all of them.
+ * @param {{ imports: Record<string, string>, files: Record<string, { source: string, imports: Record<string, string> }> }} [types]
+ *   The files that types are imported from, so that arguments of those types are checked.
  * @returns {Promise<{ server_js: string, client_js: string }>}
  */
-export async function compile(source, serverImports = []) {
+export async function compile(source, serverImports = [], types) {
   const mod = await load()
-  return JSON.parse(mod.compile(source, JSON.stringify(serverImports)))
+  return JSON.parse(mod.compile(source, JSON.stringify(serverImports), types && JSON.stringify(types)))
 }
 
 /**

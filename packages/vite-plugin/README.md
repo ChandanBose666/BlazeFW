@@ -63,6 +63,11 @@ blazefw({
     server: ['acme-db'],       // keep this one out of the browser too
     browser: ['some-package'], // fine in the browser: not server code, or an API client meant for pages
   },
+
+  // An argument of a server function whose type the compiler can't read is
+  // passed on unchecked. 'list' (default) names them when the server is built,
+  // 'error' stops the build.
+  uncheckedArgs: 'list',
 })
 ```
 
@@ -121,6 +126,10 @@ export function UserCard({ userId }) {
 The compiler sees one file. For `import { db } from './db'` the plugin (`src/server-graph.ts`) reads `./db` and what that imports, and passes the compiler the names that lead to server code. A package counts as server code when it is on the list in `src/server-modules.ts`, or when its browser build still loads a builtin with no browser equivalent (`net`, `fs`, `tls`, ...).
 
 In the same way it finds functions that call out with `fetch`, in your own files or in a package such as `axios`. A `.blazefw` function that calls another site and doesn't show which side it is for stops the build: read the key from `process.env`, or write `window.fetch`. Calls to your own address pass. The repository README has the details.
+
+The compiler also turns the parameter types of server functions into checks, and types are mostly imported. So the plugin (`src/type-files.ts`) hands it the files those types come from: the compiler names an import it needs, the plugin resolves and reads it, and so on until nothing is missing. For a package that is the `.d.ts` next to the file the import leads to, or the `types` of its `package.json`. Types in `@types/...`, or behind a subpath of a package's `exports`, aren't found and stay unchecked. These files are watched in dev, so an edit changes the check without a restart, and `vite build --ssr` says when one has changed since `vite build`.
+
+Checks for tuples and for types that contain themselves need `@blazefw/server` 0.3.0 or newer. With an older one, `vite build --ssr` stops and says so.
 
 An ordinary file is never split. If the browser needs part of a file that also uses a server package or reads `process.env`, the build stops and names the file. A secret typed into a file that shows no sign of being server code is not caught, unless the file is called `*.server.ts`; the repository README lists what is and isn't covered.
 

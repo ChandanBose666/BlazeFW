@@ -613,8 +613,11 @@ export default defineServer({
     return { user, seen: fn + JSON.stringify(args) };
   },
 });`,
+  // The usual way to write an app: the types are in a file of their own.
+  "src/types.ts": `import type { Named } from "./named";\nexport type Patch = Named & { at?: [number, number] };`,
+  "src/named.ts": `export interface Named { name: string }`,
   "src/App.blazefw.tsx": `import server from "./blazefw.server";
-type Patch = { name: string };
+import type { Patch } from "./types";
 export async function mine(id: string, patch: Patch) { const { user, seen } = server.context(); return { user, seen, patch }; }
 declare const h: any;
 export function App() { return <button onClick={() => mine("1", { name: "n" })}>go</button>; }`,
@@ -640,6 +643,10 @@ async function checkGuarded(base) {
   ]);
   const [status, wrong] = await call({ id: { $ne: null }, patch: { name: "n" } }, "user=asha");
   assert.deepEqual([status, wrong.error.message], [400, "id must be a string"]);
+  const [, far] = await call({ id: "1", patch: { name: "n", at: [1, 2, 3] } }, "user=asha");
+  assert.equal(far.error.message, "patch.at must have 2 item(s) at most");
+  const [ok, near] = await call({ id: "1", patch: { name: "n", at: [1, 2] } }, "user=asha");
+  assert.deepEqual([ok, near.patch], [200, { name: "n", at: [1, 2] }]);
 }
 
 const SERVER_PKG = fileURLToPath(new URL("../../server", import.meta.url));
@@ -701,6 +708,113 @@ ${COMPONENT}` });
   await build({ ...config, plugins: [blazefw({ sync: false })], build: { ssr: true, rollupOptions: { onwarn: (w) => warnings.push(w.message) } } });
   assert.match(warnings.join("\n"), /anyone who can reach this server can call: getUser/);
   assert.match(warnings.join("\n"), /getUser\(order\): Order/);
+});
+
+/** The checks that the browser build wrote down for the server build, by function. */
+function checksOf(root) {
+  const { endpoints } = JSON.parse(readFileSync(join(root, "node_modules/.vite/blazefw/endpoints.json"), "utf8"));
+  return Object.fromEntries(endpoints.map(({ fn }) => [fn.name, fn.params.map((p) => p.check)]));
+}
+
+const TYPED = (signature, imports = "") => ({
+  ...FAKE_SERVER,
+  ...SERVED,
+  "App.blazefw.tsx": `${imports}\nexport async function getUser(${signature}) { return process.env.X; }\n${COMPONENT}`,
+});
+
+test("types from other files, however they are imported, become checks", async () => {
+  const config = app({
+    ...TYPED(
+      "a: Order, b: T.Line[], c: Aliased, d: Shape, e: Deep, f: Sub",
+      `import { type Order } from "./types.js";
+import * as T from "./types";
+import type { Aliased } from "@/aliased";
+import type { Shape } from "shapes";
+import type { Deep } from "shapes/deep";
+import type { Sub } from "shapes/sub.js";`,
+    ),
+    "types.ts": `export * from "./line";\nexport interface Order { id: string }\nexport const same = <T>(x: T) => x;`,
+    "line.ts": `export type Line = { sku: string };`,
+    "lib/aliased.ts": `export type Aliased = "a";`,
+    "node_modules/shapes/package.json": `{"name":"shapes","main":"index.js","types":"types/index.d.ts"}`,
+    "node_modules/shapes/index.js": `module.exports = {};`,
+    "node_modules/shapes/sub.js": `module.exports = {};`,
+    "node_modules/shapes/sub.d.ts": `export declare type Sub = [1];`,
+    "node_modules/shapes/types/index.d.ts": `export { Shape } from "./shape";\nexport declare function draw(): void;`,
+    "node_modules/shapes/types/shape.d.ts": `export interface Shape { sides: number }`,
+  });
+  await build({ ...config, resolve: { alias: { "@": join(config.root, "lib") } } });
+  assert.deepEqual(checksOf(config.root).getUser, [
+    { object: { id: "string" } },
+    { array: { object: { sku: "string" } } },
+    { literal: "a" },
+    { object: { sides: "number" } },
+    // No file says where these types are. They stay unchecked, and on the list.
+    "any",
+    { tuple: [{ literal: 1 }] },
+  ]);
+  const warnings = [];
+  await build({ ...config, plugins: [blazefw({ sync: false })], resolve: { alias: { "@": join(config.root, "lib") } }, build: { ssr: true, rollupOptions: { onwarn: (w) => warnings.push(w.message) } } });
+  assert.match(warnings.join("\n"), /unchecked[^]*getUser\(e\): Deep/);
+  assert.doesNotMatch(warnings.join("\n"), /getUser\([^e]\)/);
+});
+
+test("the uncheckedArgs option stops the build at an argument it can't check", async () => {
+  const files = TYPED("id: string, when: Date");
+  await build(app(files));
+  await assert.rejects(build(app(files, { uncheckedArgs: "error" })), /App\.blazefw\.tsx[^]*getUser\(when\): Date[^]*uncheckedArgs/);
+  await build(app(TYPED("id: string, when: string"), { uncheckedArgs: "error" }));
+});
+
+test("an older @blazefw/server is not handed checks it can't read", async () => {
+  const old = { "node_modules/@blazefw/server/package.json": `{"name":"@blazefw/server","version":"0.2.1","type":"module","main":"index.js"}` };
+  const ssr = (config) => build({ ...config, plugins: [blazefw({ sync: false })], build: { ssr: true } });
+  const plain = app({ ...TYPED("id: string"), ...old });
+  await build(plain);
+  await ssr(plain);
+  const tuple = app({ ...TYPED("at: [number, number]"), ...old });
+  await build(tuple);
+  await assert.rejects(ssr(tuple), /@blazefw\/server 0\.2\.1 can't check the arguments of getUser[^]*0\.3\.0/);
+});
+
+test("the server build notices an edited types file", async () => {
+  const config = app({ ...TYPED("o: Order", `import type { Order } from "./types";`), "types.ts": `export type Order = { id: string };` });
+  const ssr = async () => {
+    const warnings = [];
+    await build({ ...config, plugins: [blazefw({ sync: false })], build: { ssr: true, rollupOptions: { onwarn: (w) => warnings.push(w.message) } } });
+    return warnings.join("\n");
+  };
+  await build(config);
+  assert.doesNotMatch(await ssr(), /changed since/);
+  writeFileSync(join(config.root, "types.ts"), `export type Order = { id: string };\n// edited`);
+  assert.match(await ssr(), /changed since the last `vite build`: types\.ts\./);
+  writeFileSync(join(config.root, "types.ts"), `export type Order = { id: number };`);
+  await assert.rejects(ssr(), /getUser in .* changed since/s);
+});
+
+test("dev: an edited types file changes the check without a restart", async () => {
+  const config = app({
+    "Api.blazefw.tsx": `import type { Patch } from "./types";\nexport async function save(patch: Patch) { return { patch, x: process.env.TEST_KEY }; }\n${COMPONENT.replace("getUser(\"1\")", "save({})")}`,
+    "types.ts": `export type Patch = { name?: string };`,
+  });
+  const dev = await createServer({ ...config, server: { port: 0, host: "127.0.0.1", ws: false }, optimizeDeps: { noDiscovery: true } });
+  await dev.listen();
+  try {
+    const url = `http://127.0.0.1:${dev.httpServer.address().port}`;
+    await (await fetch(`${url}/Api.blazefw.tsx`)).text();
+    const save = async () => (await (await fetch(`${url}/api/__blazefw/save`, post(JSON.stringify({ patch: { name: "n", role: "admin" } })))).json()).patch;
+    assert.deepEqual(await save(), { name: "n" });
+    // Nobody asks for the page again: the check has to follow by itself.
+    let now;
+    for (let i = 0; i < 100 && !now?.role; i++) {
+      if (i % 20 === 0) writeFileSync(join(config.root, "types.ts"), `export type Patch = { name?: string; role?: string };// ${i}\n`);
+      await new Promise((r) => setTimeout(r, 100));
+      now = await save();
+    }
+    assert.deepEqual(now, { name: "n", role: "admin" });
+  } finally {
+    await dev.close();
+  }
 });
 
 test("two server files stop the server build", async () => {

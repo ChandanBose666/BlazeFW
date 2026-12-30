@@ -8,15 +8,18 @@ import { compile } from './wasm.js';
 const source = `
 import pg from 'pg';
 const pool = new pg.Pool('check-pack-secret');
-export async function find(id: string) { return pool.query(id); }
+import type { Order } from './types';
+export async function find(id: string, order: Order) { return pool.query(id); }
 export function App() { return <button onClick={() => find('1')}>Go</button>; }`;
 
-const { client_js, functions_js, rpc } = await compile(source);
+const types = { imports: { './types': 't' }, files: { t: { source: 'export type Order = [number]', imports: {} } } };
+const { client_js, functions_js, rpc } = await compile(source, [], types);
 const problems = [
   client_js.includes('check-pack-secret') && 'server code reached the browser half',
   !client_js.includes('__blazefw_rpc(') && 'the browser half has no call to the server',
   !functions_js?.includes('check-pack-secret') && 'the server half is missing',
   rpc?.[0]?.params[0]?.check !== 'string' && 'arguments are not checked',
+  rpc?.[0]?.params[1]?.check?.tuple?.[0] !== 'number' && 'types from other files are not read',
 ].filter(Boolean);
 
 if (problems.length > 0) {

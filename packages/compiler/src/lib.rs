@@ -25,9 +25,18 @@ pub fn __blazefw_compiler_init() {
 /// Used by the Vite plugin when the native Rust binary is unavailable (e.g. Vercel CI).
 ///
 /// `server_imports` is optional JSON, as for the CLI's `--server-imports`.
+/// `types` is optional JSON too: the files that types are imported from, as
+/// `{ "imports": { "./types": key }, "files": { key: { "source", "imports" } } }`.
 #[wasm_bindgen]
-pub fn compile(source: &str, server_imports: Option<String>) -> Result<String, JsValue> {
-    slicer::Transformer::transform_with(source, &parse_server_imports(server_imports)?)
+pub fn compile(
+    source: &str,
+    server_imports: Option<String>,
+    types: Option<String>,
+) -> Result<String, JsValue> {
+    let types: slicer::TypeSources = types.map_or(Ok(Default::default()), |j| {
+        serde_json::from_str(&j).map_err(|e| JsValue::from_str(&format!("types: {e}")))
+    })?;
+    slicer::Transformer::transform_with_types(source, &parse_server_imports(server_imports)?, &types)
         .map(|r| r.to_json().to_string())
         .map_err(|e| JsValue::from_str(&e.to_string()))
 }

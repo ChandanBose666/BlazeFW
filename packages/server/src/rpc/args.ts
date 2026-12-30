@@ -11,7 +11,14 @@ export type Check =
   | { array: Check }
   | { record: Check }
   | { union: Check[] }
-  | { object: Record<string, Check> };
+  | { object: Record<string, Check> }
+  /** A list of this length, or longer when `rest` says what follows. */
+  | { tuple: Check[]; rest?: Check }
+  /** The check of that name in the parameter's `defs`: a type that contains itself. */
+  | { ref: string };
+
+/** Types that contain themselves may nest this deep in one argument. */
+const MAX_DEPTH = 200;
 
 /** A parameter as the compiler lists it, in order. */
 export interface ServerFnParam {
@@ -20,6 +27,8 @@ export interface ServerFnParam {
   rest?: boolean;
   /** Left out: not checked. */
   check?: Check;
+  /** What `{ ref }` stands for. */
+  defs?: Record<string, Check>;
 }
 
 export type PreparedArgs = { values: unknown[] } | { error: string };
@@ -34,7 +43,7 @@ export function prepareArgs(
     const given = Object.hasOwn(args, p.name) ? args[p.name] : undefined;
     const value = p.rest ? (given ?? []) : given;
     if (p.rest && !Array.isArray(value)) return { error: `${p.name} must be a list` };
-    const result = apply(p.check ?? "any", value, p.name);
+    const result = apply(p.check ?? "any", value, p.name, p.defs ?? {}, 0);
     if ("error" in result) return result;
     if (p.rest) values.push(...(result.value as unknown[]));
     else values.push(result.value);
@@ -72,7 +81,13 @@ const isObject = (v: unknown): v is Record<string, unknown> =>
  * aren't there, so code like `db.user.update({ data })` trusts that they aren't,
  * and an `isAdmin` that someone added must not get through.
  */
-function apply(check: Check, value: unknown, path: string): Applied {
+function apply(
+  check: Check,
+  value: unknown,
+  path: string,
+  defs: Record<string, Check>,
+  depth: number,
+): Applied {
   if (check === "any") return { value };
   if (typeof check === "string") {
     // `1e999` is valid JSON, and Infinity in JavaScript.
@@ -87,11 +102,17 @@ function apply(check: Check, value: unknown, path: string): Applied {
       ? { value }
       : { error: `${path} must be ${JSON.stringify(check.literal)}` };
   }
+  if ("ref" in check) {
+    if (!Object.hasOwn(defs, check.ref)) throw new Error(`no check called ${check.ref}`);
+    // The text of a call may nest as deep as it likes, and each level is a call here.
+    if (depth >= MAX_DEPTH) return { error: `${path} is nested too deeply` };
+    return apply(defs[check.ref]!, value, path, defs, depth + 1);
+  }
   if ("union" in check) {
     const errors: string[] = [];
     let best: { value: unknown } | undefined;
     for (const option of check.union) {
-      const result = apply(option, value, path);
+      const result = apply(option, value, path, defs, depth);
       if ("error" in result) errors.push(result.error);
       // `{ id } | { id, note }`: the option that recognises more is the right one.
       else if (!best || size(result.value) > size(best.value)) best = result;
@@ -99,16 +120,36 @@ function apply(check: Check, value: unknown, path: string): Applied {
     if (best) return best;
     // With one real option, its own message says more than "one of".
     const real = check.union.filter((o) => o !== "undefined" && o !== "null");
-    if (real.length === 1) return apply(real[0]!, value, path);
+    if (real.length === 1) return apply(real[0]!, value, path, defs, depth);
     return { error: `${path} has the wrong type` };
   }
   if ("array" in check) {
     if (!Array.isArray(value)) return { error: `${path} must be a list` };
     const items: unknown[] = [];
     for (const [i, item] of value.entries()) {
-      const result = apply(check.array, item, `${path}[${i}]`);
+      const result = apply(check.array, item, `${path}[${i}]`, defs, depth);
       if ("error" in result) return result;
       items.push(result.value);
+    }
+    return { value: items };
+  }
+  if ("tuple" in check) {
+    if (!Array.isArray(value)) return { error: `${path} must be a list` };
+    const { tuple, rest } = check;
+    if (!rest && value.length > tuple.length) {
+      return { error: `${path} must have ${tuple.length} item(s) at most` };
+    }
+    const items: unknown[] = [];
+    for (let i = 0; i < Math.max(value.length, tuple.length); i++) {
+      const item = tuple[i] ?? rest!;
+      let result = apply(item, value[i], `${path}[${i}]`, defs, depth);
+      // JSON has no undefined: in a list, a part that was left out arrives as null.
+      if ("error" in result && value[i] === null) {
+        const leftOut = apply(item, undefined, `${path}[${i}]`, defs, depth);
+        if (!("error" in leftOut)) result = leftOut;
+      }
+      if ("error" in result) return result;
+      if (i < value.length) items.push(result.value);
     }
     return { value: items };
   }
@@ -117,7 +158,7 @@ function apply(check: Check, value: unknown, path: string): Applied {
   const out: [string, unknown][] = [];
   for (const key of keys) {
     const given = Object.hasOwn(value, key) ? value[key] : undefined;
-    const result = apply("record" in check ? check.record : check.object[key]!, given, `${path}.${key}`);
+    const result = apply("record" in check ? check.record : check.object[key]!, given, `${path}.${key}`, defs, depth);
     if ("error" in result) return result;
     if (given !== undefined) out.push([key, result.value]);
   }

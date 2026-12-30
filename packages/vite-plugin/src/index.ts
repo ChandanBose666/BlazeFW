@@ -6,7 +6,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Plugin, ResolvedConfig, Rollup } from "vite";
 
 type PluginContext = Rollup.PluginContext;
-import { sliceSource, type RpcFunction, type SliceResult } from "./bridge.js";
+import { sliceSource, type RpcFunction, type SliceResult, type TypeSources } from "./bridge.js";
 import {
   endpointName,
   readArgs,
@@ -31,7 +31,8 @@ import {
   type Endpoint,
 } from "./server-build.js";
 import { findSecrets } from "./secrets.js";
-import { IN_NODE_MODULES, isServerFile, ServerGraph, SOURCE_FILE, type PackageOptions } from "./server-graph.js";
+import { IN_NODE_MODULES, isServerFile, ServerGraph, SOURCE_FILE, type PackageOptions, type Resolve } from "./server-graph.js";
+import { manifestAbove, reread, sliceWithTypes } from "./type-files.js";
 
 export interface BlazefwPluginOptions {
   /**
@@ -69,6 +70,14 @@ export interface BlazefwPluginOptions {
    * one it took for a server package, or one that calls out from the browser.
    */
   packages?: PackageOptions;
+  /**
+   * A call to a server function is checked against the types of its parameters.
+   * Where the compiler can't read a type, the argument is passed on unchecked.
+   * `"list"` names those arguments when the server is built, `"error"` stops
+   * the build at the first file that has one.
+   * @default "list"
+   */
+  uncheckedArgs?: "list" | "error";
 }
 
 const DEFAULT_PATTERN = /\.blazefw\.tsx?$/;
@@ -125,6 +134,7 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
     inspector = true,
     a11y = true,
     packages,
+    uncheckedArgs = "list",
   } = options;
 
   const pattern = include ?? DEFAULT_PATTERN;
@@ -141,7 +151,8 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
 
   // Sliced result per file. The source is kept with it because other plugins
   // hand the browser and server builds different code (React's refresh hooks).
-  const cache = new Map<string, { source: string; sliced: SliceResult }>();
+  // And the files its parameter types come from, as they were then.
+  const cache = new Map<string, { source: string; sliced: SliceResult; types: TypeSources }>();
 
   // The ordinary files each .blazefw file's split depends on.
   const helpersOf = new Map<string, string[]>();
@@ -174,6 +185,7 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
   let rendersOnServer = false;
   let config: ResolvedConfig;
   let graph: ServerGraph;
+  let resolveOwn: Resolve = async () => undefined;
 
   let constants = definedConstants({});
 
@@ -197,13 +209,18 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
     // A helper that starts or stops using a server package changes the split.
     for (const helper of files) ctx.addWatchFile(helper);
     helpersOf.set(file, files);
-    const source = JSON.stringify([code, known]);
 
     // Use cached result if available (avoids re-running the compiler
     // on every module graph re-evaluation within the same build).
     let entry = cache.get(file);
-    if (entry?.source !== source) {
-      entry = { source, sliced: await sliceSource(code, known) };
+    const typesNow = entry && reread(entry.types);
+    if (!entry || entry.source !== JSON.stringify([code, known, typesNow])) {
+      const { sliced, types } = await sliceWithTypes(
+        file,
+        (t) => sliceSource(code, known, t),
+        async (source, importer) => (await resolveOwn(source, importer)) ?? (await withPlugins(source, importer)),
+      );
+      entry = { source: JSON.stringify([code, known, types]), sliced, types };
       cache.set(file, entry);
       registerEndpoints(file, entry.sliced.rpc);
       browserFunctions.set(file, entry.sliced.browser_functions);
@@ -220,6 +237,21 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
       }
     }
     const { sliced } = entry;
+    // An edited types file changes what a call is checked against. Type imports
+    // aren't in Vite's module graph, so nothing else would notice.
+    const typeFiles = Object.keys(entry.types.files);
+    for (const types of typeFiles) ctx.addWatchFile(types);
+    helpersOf.set(file, [...files, ...typeFiles]);
+    const unchecked = sliced.rpc.flatMap((fn) =>
+      fn.params.filter((p) => p.unchecked.length > 0).map((p) => `${fn.name}(${p.name}): ${p.unchecked.join(", ")}`),
+    );
+    if (uncheckedArgs === "error" && unchecked.length > 0) {
+      ctx.error(
+        `[blazefw] ${file} has server functions with arguments that would be passed on unchecked, ` +
+          `because the compiler can't read their types:\n  ${unchecked.join("\n  ")}\n` +
+          `Write those types out, or set the plugin's uncheckedArgs option to "list".`,
+      );
+    }
     if (isSSR) return constants.show(rendersOnServer ? sliced.server_js : sliced.functions_js);
     const js = constants.show(sliced.client_js);
     return sliced.rpc.length > 0
@@ -300,7 +332,9 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
       if (!(await resolve("@blazefw/server", importer, false, true).catch(() => undefined))) {
         this.error("[blazefw] the server build needs @blazefw/server. Add it to your dependencies.");
       }
-      const entry = serverEntry(config);
+      // As the browser would get it: resolved for a server, it stays a bare name.
+      const installed = await resolveOwn("@blazefw/server", importer).catch(() => undefined);
+      const entry = serverEntry(config, installed && manifestAbove(installed)?.version);
       if ("error" in entry) this.error(`[blazefw] ${entry.error}`);
       for (const note of entry.notes) this.warn(`[blazefw] ${note}`);
       return entry.code;
@@ -404,8 +438,10 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
 
     writeBundle() {
       if (isBuild && !isSSRBuild) {
-        const own = [...this.getModuleIds()].filter((id) => !IN_NODE_MODULES.test(id) && existsSync(id));
-        writeEndpoints(config.cacheDir, config.root, endpoints.values(), own);
+        // With the files that parameter types come from: the site doesn't load them.
+        const types = [...cache.values()].flatMap((entry) => Object.keys(entry.types.files));
+        const own = [...this.getModuleIds(), ...types].filter((id) => !IN_NODE_MODULES.test(id) && existsSync(id));
+        writeEndpoints(config.cacheDir, config.root, endpoints.values(), new Set(own));
       }
     },
 
@@ -440,9 +476,10 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
         config.appType === "custom" || (isSSRBuild && !isServerBuild) || Boolean(process.env.VITEST);
       const resolve = config.createResolver();
       constants = definedConstants(config.define);
+      // Not as SSR: what matters is what the browser would get.
+      resolveOwn = (source, importer) => resolve(source, importer, false, false);
       graph = new ServerGraph(
-        // Not as SSR: what matters is what the browser would get.
-        (source, importer) => resolve(source, importer, false, false),
+        resolveOwn,
         (file) => pattern.test(file),
         packages,
         constants.hide,
@@ -465,12 +502,17 @@ export function blazefw(options: BlazefwPluginOptions = {}): Plugin {
       }
       // Vite only refreshes the import URLs of files that use a changed helper.
       // Naming those files here makes it split them again.
-      const users = [...helpersOf].filter(([, helpers]) => helpers.includes(file));
+      const users = [...helpersOf]
+        .filter(([, helpers]) => helpers.includes(file))
+        .flatMap(([user]) => [...(server.moduleGraph.getModulesByFile(user) ?? [])]);
       if (users.length === 0) return;
-      return [
-        ...modules,
-        ...users.flatMap(([user]) => [...(server.moduleGraph.getModulesByFile(user) ?? [])]),
-      ];
+      // Split them again now, and not when a page next asks: until then calls
+      // would be checked against the old types.
+      for (const user of users) {
+        server.moduleGraph.invalidateModule(user);
+        void server.transformRequest(user.url).catch(() => {});
+      }
+      return [...modules, ...users];
     },
 
     async transform(code, id, options) {

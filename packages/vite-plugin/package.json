@@ -1,6 +1,6 @@
 {
   "name": "@blazefw/vite-plugin",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "BlazeFW Vite plugin — intercepts .blazefw.tsx files and routes them through the Rust compiler binary via stdin/stdout JSON bridge, splitting each file into server and client bundles automatically",
   "type": "module",
   "main": "./dist/index.js",

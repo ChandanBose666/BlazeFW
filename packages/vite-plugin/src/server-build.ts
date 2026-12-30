@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import type { UserConfig } from "vite";
+import type { Check } from "@blazefw/server/dev";
 import type { RpcFunction } from "./bridge.js";
 
 /**
@@ -134,15 +135,36 @@ export function serverNotes(root: string, endpoints: readonly Endpoint[]): strin
   ];
 }
 
-/** The server's entry module, or an error message. */
+/** `tuple` and `ref`, which @blazefw/server reads from 0.3.0 on. An older one would refuse honest calls. */
+function isNewCheck(check: Check | undefined): boolean {
+  if (typeof check !== "object") return false;
+  if ("tuple" in check || "ref" in check) return true;
+  if ("array" in check) return isNewCheck(check.array);
+  if ("record" in check) return isNewCheck(check.record);
+  if ("union" in check) return check.union.some(isNewCheck);
+  return "object" in check && Object.values(check.object).some(isNewCheck);
+}
+
+const isBefore03 = (version: string) => /^0\.[012]\./.test(version);
+
+/** The server's entry module, or an error message. `serverVersion`: the app's @blazefw/server. */
 export function serverEntry(
   config: { root: string; cacheDir: string; base: string; build: { outDir: string } },
+  serverVersion?: string,
 ): { code: string; notes: string[] } | { error: string } {
   const list = readList(config.cacheDir);
   if (!list) {
     return { error: "run `vite build` before `vite build --ssr`: it finds out which functions the site calls." };
   }
   const { endpoints } = list;
+  const tooNew = endpoints.filter(({ fn }) => fn.params.some((p) => isNewCheck(p.check))).map((e) => e.fn.name);
+  if (serverVersion && isBefore03(serverVersion) && tooNew.length > 0) {
+    return {
+      error:
+        `@blazefw/server ${serverVersion} can't check the arguments of ${tooNew.join(", ")}: lists of a fixed ` +
+        `shape and types that contain themselves need 0.3.0 or newer. Raise @blazefw/server in your package.json.`,
+    };
+  }
   const changed = changedSince(list, config.root);
   const files = [...new Set(endpoints.map((e) => e.file))];
   const outDir = resolve(config.root, config.build.outDir);

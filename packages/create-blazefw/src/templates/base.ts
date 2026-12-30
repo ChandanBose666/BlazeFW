@@ -26,14 +26,14 @@ export function packageJson(opts: BaseTemplateOptions): string {
       },
       dependencies: {
         '@blazefw/primitives': '^0.1.0',
-        '@blazefw/server': '^0.2.1',
+        '@blazefw/server': '^0.3.0',
         '@blazefw/web': '^0.1.6',
         react: '^18.3.1',
         'react-dom': '^18.3.1',
       },
       devDependencies: {
-        '@blazefw/compiler': '^0.4.0',
-        '@blazefw/vite-plugin': '^0.4.1',
+        '@blazefw/compiler': '^0.5.0',
+        '@blazefw/vite-plugin': '^0.5.0',
         '@types/node': '^22.0.0',
         '@types/react': '^18',
         '@types/react-dom': '^18',

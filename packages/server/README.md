@@ -71,7 +71,8 @@ export async function getUser(id) {
   cookies: browsers ask before sending JSON across origins, and this server
   allows none.
 - Arguments are checked against the types the function was written with, as far
-  as the compiler can read them (400 otherwise). See `src/rpc/args.ts`.
+  as the compiler can read them (400 otherwise). See `src/rpc/args.ts`. A type
+  that contains itself may nest 200 levels deep in one argument.
 - `blazefw.server.ts` decides who may call (see "Who may call").
 
 ## Running a built app

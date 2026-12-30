@@ -135,10 +135,17 @@ export async function myOrders(limit: number) {
 
 `limit` is checked too. The compiler turns the parameter types into checks that
 run on the server: a call with the wrong type gets a 400, and properties the type
-doesn't have are dropped. It reads types written in the same file, with
-`Partial`, `Required`, `Pick`, `Omit`, `Record`, `extends`, `&` and enums. Types
-imported from other files, generics and `Date` can't be read; the server build
-lists the arguments it doesn't check.
+doesn't have are dropped. It reads types written in the same file and types
+imported from other files (`import type`, `import * as T`, `export * from`, path
+aliases, a package's `.d.ts`), with `Partial`, `Required`, `Pick`, `Omit`,
+`Record`, `extends`, `&`, enums, generics such as `Page<Order>`, tuples, and types
+that contain themselves.
+
+What it can't read is passed on unchecked: `Date`, `Map`, `Set`, mapped and
+conditional types, inferred types such as `z.infer<typeof schema>`, and a
+package whose types are in `@types/...` or behind a subpath of its `exports`.
+The server build lists those arguments. With `blazefw({ uncheckedArgs: 'error' })`
+they stop the build instead.
 
 Arguments and answers travel as JSON, whatever TypeScript says: a `Date` arrives as
 a string, a `Map` or `Set` as `{}`, `undefined` and `NaN` as `null`, and a `bigint`

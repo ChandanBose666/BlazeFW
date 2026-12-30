@@ -581,13 +581,162 @@ fn types_the_compiler_cannot_read_are_named() {
     let p = params(
         r#"
 import type { Order } from './types';
-interface Tree { value: string; kids: Tree[] }
 interface Child extends Order { a: string }
-export async function f(o: Order, when: Date, t: Tree, c: Child, x, y: any, z: { order: Order; id: string }, n: Partial<Tree>)"#,
+export async function f(o: Order, when: Date, c: Child, x, y: any, z: { order: Order; id: string }, m: Map<string, number>, n: Partial<Order>, l: Order[])"#,
     );
     let unchecked: Vec<_> = p.iter().map(|p| p.unchecked.join(",")).collect();
-    assert_eq!(unchecked, ["Order", "Date", "Tree", "Order", "no type", "any", "Order", "Tree"]);
-    assert_eq!(p[6].check, serde_json::json!({ "object": { "order": "any", "id": "string" } }));
+    assert_eq!(unchecked, ["Order", "Date", "Order", "no type", "any", "Order", "Map", "Order", "Order"]);
+    assert_eq!(p[5].check, serde_json::json!({ "object": { "order": "any", "id": "string" } }));
+}
+
+/// The parameters of `signature`, with other files to take types from.
+fn params_with(signature: &str, files: &[(&str, &str, &[(&str, &str)])]) -> SliceResult {
+    use compiler::slicer::{TypeFile, TypeSources};
+    let links = |l: &[(&str, &str)]| l.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+    let sources = TypeSources {
+        imports: links(&[("./types", "types.ts"), ("pkg", "pkg.d.ts")]),
+        files: files
+            .iter()
+            .map(|(key, source, imports)| {
+                (key.to_string(), TypeFile { source: source.to_string(), imports: links(imports) })
+            })
+            .collect(),
+    };
+    Transformer::transform_with_types(&format!("{signature} {{ return process.env.X; }}"), &[], &sources)
+        .expect("transform should succeed")
+}
+
+#[test]
+fn types_from_other_files_are_checked() {
+    use serde_json::json;
+    let types = r#"
+import { Line } from './line';
+import type * as M from './money';
+export interface Order { id: string; lines: Line[]; total: M.Money }
+export type { Line as Row } from './line';
+export * from './more';
+interface Hidden { h: number }
+export { Hidden as Shown };
+export default interface Patch { name?: string }
+// Only valid in a .ts file:
+export const same = <T>(x: T) => x;
+"#;
+    let r = params_with(
+        r#"
+import type { Order, Row, Extra, Shown } from './types';
+import Patch, { type Order as O } from './types';
+import * as T from './types';
+import type { Legacy } from 'pkg';
+type Order2 = Order & { z: number };
+interface Line { mine: boolean }
+export async function f(a: Order, b: Partial<O>, c: T.Order[], d: Order2, e: Row, g: Extra, h: Shown, i: Patch, j: Line, k: Legacy, l: T.Nope)"#,
+        &[
+            ("types.ts", types, &[("./line", "line.ts"), ("./money", "money.ts"), ("./more", "more.ts")]),
+            ("line.ts", "export type Line = { sku: string }", &[]),
+            ("money.ts", "export type Money = { cents: number }", &[]),
+            ("more.ts", "export * from './types'; export type Extra = 'x';", &[("./types", "types.ts")]),
+            ("pkg.d.ts", "export declare interface Legacy { old: boolean }\nexport function f(): void;", &[]),
+        ],
+    );
+    let p = &r.rpc[0].params;
+    let opt = |c: serde_json::Value| json!({ "union": [c, "undefined"] });
+    let line = json!({ "object": { "sku": "string" } });
+    let order = json!({ "id": "string", "lines": { "array": line }, "total": { "object": { "cents": "number" } } });
+    let checks: Vec<_> = p.iter().map(|p| p.check.clone()).collect();
+    assert_eq!(checks, [
+        json!({ "object": order }),
+        json!({ "object": order.as_object().unwrap().iter().map(|(k, v)| (k.clone(), opt(v.clone()))).collect::<serde_json::Map<_, _>>() }),
+        json!({ "array": { "object": order } }),
+        json!({ "object": { "id": "string", "lines": { "array": line }, "total": { "object": { "cents": "number" } }, "z": "number" } }),
+        line.clone(),
+        json!({ "literal": "x" }),
+        json!({ "object": { "h": "number" } }),
+        json!({ "object": { "name": opt(json!("string")) } }),
+        // A name means what it means in the file that uses it.
+        json!({ "object": { "mine": "boolean" } }),
+        json!({ "object": { "old": "boolean" } }),
+        json!("any"),
+    ]);
+    let unchecked: Vec<_> = p.iter().map(|p| p.unchecked.join(",")).collect();
+    assert_eq!(unchecked[10], "T.Nope");
+    assert!(unchecked[..10].iter().all(String::is_empty), "{unchecked:?}");
+    assert!(r.wanted_types.is_empty(), "{:?}", r.wanted_types);
+}
+
+#[test]
+fn imports_that_types_need_are_asked_for() {
+    let wanted = |r: &SliceResult| -> Vec<(String, String)> {
+        r.wanted_types.iter().map(|w| (w.from.clone(), w.source.clone())).collect()
+    };
+    let source = r#"
+import type { Order } from './types';
+import { unused } from './other';
+export async function f(a: Order, b: string)"#;
+    let r = params_with(source, &[]);
+    assert_eq!(wanted(&r), [("".to_string(), "./types".to_string())]);
+    assert_eq!(r.rpc[0].params[0].unchecked, ["Order"]);
+
+    let r = params_with(source, &[("types.ts", "export type { Order } from './order'", &[])]);
+    assert_eq!(wanted(&r), [("types.ts".to_string(), "./order".to_string())]);
+
+    // A file that can't be read leaves the type unchecked, and the build goes on.
+    let r = params_with(source, &[("types.ts", "export type Order = {{{", &[])]);
+    assert_eq!(r.rpc[0].params[0].unchecked, ["Order"]);
+}
+
+#[test]
+fn interfaces_of_one_name_are_one_type() {
+    let p = params(
+        r#"
+interface A { x: string }
+interface A { y: number }
+export async function f(a: A)"#,
+    );
+    assert_eq!(p[0].check, serde_json::json!({ "object": { "x": "string", "y": "number" } }));
+}
+
+#[test]
+fn generic_types_tuples_and_types_that_contain_themselves_are_checked() {
+    use serde_json::json;
+    let p = params(
+        r#"
+type Box<T> = { value: T };
+interface Page<T, N = number> { items: T[]; next?: N }
+type Pair<T> = Box<Box<T>>;
+interface Tree { value: string; kids: Tree[] }
+type List<T> = { head: T; tail?: List<T> };
+type Json = string | number | Json[] | { [key: string]: Json };
+type Grow<T> = { next: Grow<T[]> };
+export async function f(a: Box<number>, b: Page<string>, c: Pair<'x'>, d: [number, string], e: [id: number, note?: string, ...tags: string[]],
+    g: Tree, h: List<number>, i: Json, j: Box, k: readonly [Tree], l: Grow<string>, m: Partial<Tree>)"#,
+    );
+    let opt = |c: serde_json::Value| json!({ "union": [c, "undefined"] });
+    let checks: Vec<_> = p.iter().map(|p| p.check.clone()).collect();
+    let tree = json!({ "object": { "value": "string", "kids": { "array": { "ref": "Tree" } } } });
+    let list = json!({ "object": { "head": "number", "tail": opt(json!({ "ref": "List:0[\"number\"]" })) } });
+    let json_type = json!({ "union": ["string", "number", { "array": { "ref": "Json" } }, { "record": { "ref": "Json" } }] });
+    assert_eq!(checks[..10], [
+        json!({ "object": { "value": "number" } }),
+        json!({ "object": { "items": { "array": "string" }, "next": opt(json!("number")) } }),
+        json!({ "object": { "value": { "object": { "value": { "literal": "x" } } } } }),
+        json!({ "tuple": ["number", "string"] }),
+        json!({ "tuple": ["number", opt(json!("string"))], "rest": "string" }),
+        tree.clone(),
+        list.clone(),
+        json_type.clone(),
+        json!("any"),
+        json!({ "tuple": [tree] }),
+    ]);
+    assert_eq!(json!(p[5].defs), json!({ "Tree": tree }));
+    assert_eq!(json!(p[6].defs), json!({ "List:0[\"number\"]": list }));
+    assert_eq!(json!(p[7].defs), json!({ "Json": json_type }));
+    assert!(p[0].defs.is_empty());
+    // Partial only changes the outer fields.
+    assert_eq!(checks[11], json!({ "object": { "value": opt(json!("string")), "kids": opt(json!({ "array": { "ref": "Tree" } })) } }));
+    assert_eq!(json!(p[11].defs), json!({ "Tree": tree }));
+    let unchecked: Vec<_> = p.iter().map(|p| p.unchecked.join(",")).collect();
+    assert_eq!(unchecked[8..], ["Box", "", "Grow", ""]);
+    assert!(unchecked[..8].iter().all(String::is_empty), "{unchecked:?}");
 }
 
 #[test]
