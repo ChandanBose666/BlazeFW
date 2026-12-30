@@ -88,6 +88,21 @@ describe("prepareArgs", () => {
     expect(run(nested(150, { value: "leaf", kids: [] }))).toHaveProperty("values");
     // 1 MB of `{"value":"v","kids":[` nests about 50,000 deep.
     expect(run(nested(50_000, { value: "leaf", kids: [] }))).toHaveProperty("error", expect.stringMatching(/nested too deeply$/));
+
+    // Every level is looked at once, however many options a union has.
+    const list: Check = { object: { head: "number", tail: optional({ ref: "List" }) } };
+    let chain: unknown = { head: "bad" };
+    for (let i = 0; i < 100; i++) chain = { head: 1, tail: chain };
+    expect(prepareArgs([{ name: "x", check: list, defs: { List: list } }], { x: chain })).toHaveProperty(
+      "error",
+      expect.stringMatching(/tail\.head must be a number$/),
+    );
+    const kids: Check = { array: { ref: "Node" } };
+    const node: Check = { union: [{ object: { kids, type: { literal: "a" } } }, { object: { kids, type: { literal: "b" } } }] };
+    let deep: unknown = { type: "b", kids: [] };
+    for (let i = 0; i < 100; i++) deep = { type: i % 2 ? "a" : "b", kids: [deep] };
+    expect(prepareArgs([{ name: "x", check: node, defs: { Node: node } }], { x: deep })).toEqual({ values: [deep] });
+
     expect(() => prepareArgs([{ name: "x", check: { ref: "Gone" } }], { x: 1 })).toThrow("no check called Gone");
   });
 

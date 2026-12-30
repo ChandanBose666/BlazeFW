@@ -43,7 +43,7 @@ export function prepareArgs(
     const given = Object.hasOwn(args, p.name) ? args[p.name] : undefined;
     const value = p.rest ? (given ?? []) : given;
     if (p.rest && !Array.isArray(value)) return { error: `${p.name} must be a list` };
-    const result = apply(p.check ?? "any", value, p.name, p.defs ?? {}, 0);
+    const result = apply(p.check ?? "any", value, p.name, { defs: p.defs ?? {}, done: new WeakMap() }, 0);
     if ("error" in result) return result;
     if (p.rest) values.push(...(result.value as unknown[]));
     else values.push(result.value);
@@ -62,6 +62,12 @@ export function byName(
 }
 
 type Applied = { value: unknown } | { error: string };
+
+/** What `{ ref }` stands for, and what the checks by name have said so far in this argument. */
+interface Scope {
+  defs: Record<string, Check>;
+  done: WeakMap<object, Map<string, Applied>>;
+}
 
 const EXPECTED = {
   string: "a string",
@@ -85,7 +91,7 @@ function apply(
   check: Check,
   value: unknown,
   path: string,
-  defs: Record<string, Check>,
+  scope: Scope,
   depth: number,
 ): Applied {
   if (check === "any") return { value };
@@ -103,31 +109,38 @@ function apply(
       : { error: `${path} must be ${JSON.stringify(check.literal)}` };
   }
   if ("ref" in check) {
-    if (!Object.hasOwn(defs, check.ref)) throw new Error(`no check called ${check.ref}`);
+    if (!Object.hasOwn(scope.defs, check.ref)) throw new Error(`no check called ${check.ref}`);
     // The text of a call may nest as deep as it likes, and each level is a call here.
     if (depth >= MAX_DEPTH) return { error: `${path} is nested too deeply` };
-    return apply(defs[check.ref]!, value, path, defs, depth + 1);
+    if (typeof value !== "object" || value === null) return apply(scope.defs[check.ref]!, value, path, scope, depth + 1);
+    // Once for each part of the argument: every option of a union gets here, and
+    // without this a list 40 deep would be checked 2^40 times.
+    const done = scope.done.get(value) ?? new Map<string, Applied>();
+    scope.done.set(value, done);
+    let result = done.get(check.ref);
+    if (!result) done.set(check.ref, (result = apply(scope.defs[check.ref]!, value, path, scope, depth + 1)));
+    return result;
   }
   if ("union" in check) {
-    const errors: string[] = [];
+    const errors = new Map<Check, string>();
     let best: { value: unknown } | undefined;
     for (const option of check.union) {
-      const result = apply(option, value, path, defs, depth);
-      if ("error" in result) errors.push(result.error);
+      const result = apply(option, value, path, scope, depth);
+      if ("error" in result) errors.set(option, result.error);
       // `{ id } | { id, note }`: the option that recognises more is the right one.
       else if (!best || size(result.value) > size(best.value)) best = result;
     }
     if (best) return best;
     // With one real option, its own message says more than "one of".
     const real = check.union.filter((o) => o !== "undefined" && o !== "null");
-    if (real.length === 1) return apply(real[0]!, value, path, defs, depth);
+    if (real.length === 1) return { error: errors.get(real[0]!)! };
     return { error: `${path} has the wrong type` };
   }
   if ("array" in check) {
     if (!Array.isArray(value)) return { error: `${path} must be a list` };
     const items: unknown[] = [];
     for (const [i, item] of value.entries()) {
-      const result = apply(check.array, item, `${path}[${i}]`, defs, depth);
+      const result = apply(check.array, item, `${path}[${i}]`, scope, depth);
       if ("error" in result) return result;
       items.push(result.value);
     }
@@ -142,10 +155,10 @@ function apply(
     const items: unknown[] = [];
     for (let i = 0; i < Math.max(value.length, tuple.length); i++) {
       const item = tuple[i] ?? rest!;
-      let result = apply(item, value[i], `${path}[${i}]`, defs, depth);
+      let result = apply(item, value[i], `${path}[${i}]`, scope, depth);
       // JSON has no undefined: in a list, a part that was left out arrives as null.
       if ("error" in result && value[i] === null) {
-        const leftOut = apply(item, undefined, `${path}[${i}]`, defs, depth);
+        const leftOut = apply(item, undefined, `${path}[${i}]`, scope, depth);
         if (!("error" in leftOut)) result = leftOut;
       }
       if ("error" in result) return result;
@@ -158,7 +171,7 @@ function apply(
   const out: [string, unknown][] = [];
   for (const key of keys) {
     const given = Object.hasOwn(value, key) ? value[key] : undefined;
-    const result = apply("record" in check ? check.record : check.object[key]!, given, `${path}.${key}`, defs, depth);
+    const result = apply("record" in check ? check.record : check.object[key]!, given, `${path}.${key}`, scope, depth);
     if ("error" in result) return result;
     if (given !== undefined) out.push([key, result.value]);
   }
