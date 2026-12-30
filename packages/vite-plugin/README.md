@@ -8,6 +8,22 @@ BlazeFW Vite plugin — intercepts `.blazefw.tsx` files and routes them through 
 npm install -D @blazefw/vite-plugin
 ```
 
+It works with Vite 5, 6, 7 and 8, and new projects get Vite 8. Use 6.4.6, 7.3.8, 8.4 or newer:
+in Vite 5 and in older releases of the others, someone on your network can run code on your
+computer while `vite dev` is open to it with `--host`
+([GHSA-p4f5-76q4-ffq7](https://github.com/advisories/GHSA-p4f5-76q4-ffq7)). Built sites aren't
+affected. Vite 5 gets no fix. To move an app, which needs Node 20.19+ or 22.12+:
+
+```bash
+npm install -D vite@8 @vitejs/plugin-react@6 @blazefw/vite-plugin@latest
+```
+
+- Vite 8 builds for Chrome and Edge 111, Firefox 114 and Safari 16.4 or newer. `build.target`
+  changes that.
+- It keeps parts of an object or a JSON file that nothing uses, where older versions often
+  dropped them. So a secret next to a value that the page uses is in the download. Keep it in a
+  `*.server.ts` file or in `process.env`.
+
 The plugin uses the native `blazefw-compiler` binary when it finds one, and the WASM build that ships with `@blazefw/compiler` otherwise. The binary resolves in this order:
 1. `BLAZEFW_COMPILER_BIN` environment variable
 2. `packages/compiler/target/release/blazefw-compiler` (release build)

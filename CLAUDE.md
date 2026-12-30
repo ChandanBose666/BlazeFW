@@ -72,7 +72,7 @@ src/
 - The plugin calls the Rust binary as a subprocess via `spawnSync` (stdin → stdout JSON)
 - Binary resolution order: `BLAZEFW_COMPILER_BIN` env var → release build → debug build
 - Results cached per file ID — cleared on HMR hot update
-- SSR detection via `options?.ssr` (Vite 5 transform hook second arg)
+- SSR detection via `options?.ssr` (second argument of Vite's `load` and `transform` hooks)
 - Source maps not yet emitted — pending swc codegen source map support (future task)
 - `packages/vite-plugin` is a separate workspace package (`@blazefw/vite-plugin`)
 
